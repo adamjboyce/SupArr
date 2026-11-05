@@ -229,18 +229,24 @@ def execute_import(config: dict, api_key: str, action: ImportAction) -> bool:
     id_field = config["id_field"]
     entity_id = action.entity_id
 
-    # Get manual import preview
-    params = f"downloadId={action.download_id}&filterExistingFiles=true"
-    if entity_id:
-        params += f"&{id_field}={entity_id}"
-
-    preview = api_call(config["base"], api_key, f"/manualimport?{params}")
-    if not preview or not isinstance(preview, list) or not preview:
-        # Try without filtering existing files
-        params = params.replace("filterExistingFiles=true", "filterExistingFiles=false")
-        preview = api_call(config["base"], api_key, f"/manualimport?{params}")
-        if not preview or not isinstance(preview, list) or not preview:
-            return False
+    # Get manual import preview. Ask by downloadId alone first: Sonarr v4 returns an
+    # empty list when downloadId and seriesId are combined, which made every
+    # "matched by ID" import fail (2026-11-05).
+    preview = None
+    for with_id in (False, True):
+        if with_id and not entity_id:
+            continue
+        for filter_existing in ("true", "false"):
+            params = f"downloadId={action.download_id}&filterExistingFiles={filter_existing}"
+            if with_id:
+                params += f"&{id_field}={entity_id}"
+            preview = api_call(config["base"], api_key, f"/manualimport?{params}")
+            if preview and isinstance(preview, list):
+                break
+        if preview and isinstance(preview, list):
+            break
+    if not preview or not isinstance(preview, list):
+        return False
 
     files = []
     for item in preview:
@@ -261,7 +267,7 @@ def execute_import(config: dict, api_key: str, action: ImportAction) -> bool:
             eps = item.get("episodes", [])
             if not eps:
                 continue
-            entry["seriesId"] = entity_id
+            entry["seriesId"] = (item.get("series") or {}).get("id") or entity_id
             entry["seasonNumber"] = item.get("seasonNumber")
             entry["episodeIds"] = [e["id"] for e in eps]
 
@@ -340,10 +346,11 @@ def main():
                         total_success += 1
                         log.info("  -> OK")
                     else:
-                        # Import failed (no files on disk) — remove and blocklist
-                        # so the arr doesn't re-grab the same broken release
-                        log.warning("  -> FAILED, removing + blocklisting")
-                        execute_remove(config, api_key, action, delete_from_client=True, blocklist=True)
+                        # Leave it in the queue. A failed import is not proof the release is
+                        # bad: from March to Nov 2026 a broken preview query sent ~5,000 good
+                        # releases down a remove + blocklist path. queue-cleanup.sh or a human
+                        # handles anything genuinely broken.
+                        log.warning("  -> FAILED, left in queue for manual review")
                 else:
                     total_success += 1
 
