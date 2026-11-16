@@ -4,7 +4,12 @@
 Sweeps completed queue items and force-imports those stuck on:
 - "matched by ID" (Radarr/Sonarr — release name doesn't match but ID does)
 - "unmatched tracks" (Lidarr — metadata mismatch on new releases)
-- "folder mismatch" (Sonarr — folder naming doesn't match season structure)
+
+Never force-imports "folder mismatch" ("Episode X was unexpected considering the
+<folder> folder name"): the release title and the file inside disagree on the
+episode number (e.g. Disney+ rips numbered differently from TVDB), and the preview
+maps by the file's number, so forcing it files the wrong episode. Those are left
+for queue-cleanup.sh to blocklist so Sonarr tries another release (2026-11-16).
 
 Also cleans up:
 - "not an upgrade" → remove from queue (keep download)
@@ -180,7 +185,11 @@ def scan_queue(arr_name: str, config: dict, api_key: str) -> list[ImportAction]:
         if state == "importing" and issue == "unknown":
             continue
 
-        if issue in ("matched_by_id", "folder_mismatch", "unmatched_tracks", "import_failed"):
+        if issue == "folder_mismatch":
+            log.info("%s: SKIP %s (folder_mismatch — episode numbering ambiguous, left for queue-cleanup)",
+                     arr_name, title)
+            continue
+        if issue in ("matched_by_id", "unmatched_tracks", "import_failed"):
             actions.append(ImportAction(
                 arr=arr_name,
                 action="import",
