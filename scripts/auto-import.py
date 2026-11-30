@@ -40,6 +40,10 @@ log = logging.getLogger("auto-import")
 
 DRY_RUN = "--dry-run" in sys.argv
 
+# Container-side mount for download clients in every *arr. Imports from anywhere
+# else (i.e. the library) are refused, see execute_import.
+DOWNLOADS_PREFIX = "/downloads/"
+
 
 # ================================================================
 # Arr configurations — add API keys here
@@ -235,26 +239,27 @@ def scan_queue(arr_name: str, config: dict, api_key: str) -> list[ImportAction]:
 
 def execute_import(config: dict, api_key: str, action: ImportAction) -> bool:
     """Execute a manual import for a blocked download."""
-    id_field = config["id_field"]
     entity_id = action.entity_id
 
-    # Get manual import preview. Ask by downloadId alone first: Sonarr v4 returns an
-    # empty list when downloadId and seriesId are combined, which made every
-    # "matched by ID" import fail (2026-11-05).
-    preview = None
-    for with_id in (False, True):
-        if with_id and not entity_id:
-            continue
-        for filter_existing in ("true", "false"):
-            params = f"downloadId={action.download_id}&filterExistingFiles={filter_existing}"
-            if with_id:
-                params += f"&{id_field}={entity_id}"
-            preview = api_call(config["base"], api_key, f"/manualimport?{params}")
-            if preview and isinstance(preview, list):
-                break
-        if preview and isinstance(preview, list):
-            break
+    # Preview by downloadId ONLY. Never add seriesId/movieId/artistId (2026-11-30):
+    # when Sonarr doesn't recognise the downloadId, a request that also carries the
+    # series id returns EVERY file already in that series' library folder
+    # (filterExistingFiles has no effect). Importing a library file onto itself makes
+    # Sonarr delete it as an "Upgrade" (recycle bin off) and then fail the copy.
+    # That destroyed ~460 episodes across 4 series between Nov 3 and Nov 30.
+    preview = api_call(
+        config["base"], api_key,
+        f"/manualimport?downloadId={action.download_id}&filterExistingFiles=true",
+    )
     if not preview or not isinstance(preview, list):
+        return False
+
+    # Hard guard: only ever import files that live under the downloads mount.
+    unsafe = [i.get("path", "") for i in preview
+              if not str(i.get("path", "")).startswith(DOWNLOADS_PREFIX)]
+    if unsafe:
+        log.error("%s: REFUSING import of %s, preview returned %d path(s) outside %s, e.g. %s",
+                  action.arr, action.title[:70], len(unsafe), DOWNLOADS_PREFIX, unsafe[0][:120])
         return False
 
     files = []
