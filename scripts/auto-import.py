@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -237,6 +238,48 @@ def scan_queue(arr_name: str, config: dict, api_key: str) -> list[ImportAction]:
     return actions
 
 
+
+# ================================================================
+# Name check for "matched by ID" imports
+# ================================================================
+# Sonarr/Radarr hold a download when its release name doesn't parse to the
+# series/movie it was grabbed for. We only force those through when the
+# release name still contains the show's own title (or a known alias) as a
+# run of whole words, e.g. "Married.at.First.Sight.Australia" vs
+# "Married at First Sight (AU)". Anything else waits for a human.
+
+def _tokens(text: str) -> list[str]:
+    text = text.lower().replace("&", " and ").replace("'", "")
+    return re.findall(r"[a-z0-9]+", text)
+
+
+def _core_title(title: str) -> list[str]:
+    # Drop "(AU)", "(US)", "(2005)" and similar qualifiers.
+    return _tokens(re.sub(r"\([^)]*\)", " ", title))
+
+
+def _contains_run(haystack: list[str], needle: list[str]) -> bool:
+    n = len(needle)
+    return n > 0 and any(haystack[i:i + n] == needle for i in range(len(haystack) - n + 1))
+
+
+def release_matches_entity(release_title: str, names: list[str]) -> bool:
+    rel = _tokens(release_title)
+    return any(_contains_run(rel, _core_title(n)) for n in names if n)
+
+
+def entity_names(config: dict, api_key: str, arr: str, entity_id: int | None) -> list[str]:
+    if not entity_id or arr not in ("sonarr", "radarr"):
+        return []
+    ep = "series" if arr == "sonarr" else "movie"
+    ent = api_call(config["base"], api_key, f"/{ep}/{entity_id}")
+    if not isinstance(ent, dict):
+        return []
+    names = [ent.get("title", "")]
+    names += [a.get("title", "") for a in ent.get("alternateTitles", []) or []]
+    return names
+
+
 def execute_import(config: dict, api_key: str, action: ImportAction) -> bool:
     """Execute a manual import for a blocked download."""
     entity_id = action.entity_id
@@ -261,6 +304,15 @@ def execute_import(config: dict, api_key: str, action: ImportAction) -> bool:
         log.error("%s: REFUSING import of %s, preview returned %d path(s) outside %s, e.g. %s",
                   action.arr, action.title[:70], len(unsafe), DOWNLOADS_PREFIX, unsafe[0][:120])
         return False
+
+    # Name check (2026-11-30): only force a matched-by-ID import when the release
+    # name contains the show's/movie's own title. Otherwise leave it for a human.
+    if action.reason == "matched_by_id" and action.arr in ("sonarr", "radarr"):
+        names = entity_names(config, api_key, action.arr, entity_id)
+        if not names or not release_matches_entity(action.title, names):
+            log.warning("%s: HOLD %s, release name doesn't contain %r (or an alias); left for manual import",
+                        action.arr, action.title[:70], names[0] if names else entity_id)
+            return False
 
     files = []
     for item in preview:
