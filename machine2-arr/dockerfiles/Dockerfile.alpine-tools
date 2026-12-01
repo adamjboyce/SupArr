@@ -1,2 +1,2 @@
 FROM alpine:latest
-RUN apk add --no-cache curl jq bash coreutils
+RUN apk add --no-cache curl jq bash coreutils tar postgresql16-client

@@ -1,0 +1,23 @@
+# Config backup excludes for machine1-plex (Spyglass). Paths are relative to APPDATA's
+# parent, so they start with "data/". Regenerable data only — never exclude databases.
+data/backups
+data/logs
+data/plex/config/Library/Application Support/Plex Media Server/Metadata
+data/plex/config/Library/Application Support/Plex Media Server/Media
+data/plex/config/Library/Application Support/Plex Media Server/Cache
+data/plex/config/Library/Application Support/Plex Media Server/Codecs
+data/plex/config/Library/Application Support/Plex Media Server/Drivers
+data/plex/config/Library/Application Support/Plex Media Server/Logs
+data/plex/config/Library/Application Support/Plex Media Server/Crash Reports
+data/plex/config/Library/Application Support/Plex Media Server/Diagnostics
+data/plex/config/Library/Application Support/Plex Media Server/Updates
+data/plex/transcode
+data/stash/generated
+data/stash/cache
+data/tdarr/server/Tdarr/Backups
+data/tdarr/server/Tdarr/DB2.bak
+data/tdarr/logs
+data/tdarr/transcode_cache
+data/kometa/config/overlays
+data/kometa/config/logs
+data/kometa/config/config.cache*

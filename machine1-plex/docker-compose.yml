@@ -218,11 +218,12 @@ services:
     image: alpine:latest
     container_name: backup-spyglass
     restart: unless-stopped
-    entrypoint: ["/bin/sh", "-c", "apk add --no-cache curl jq bash > /dev/null 2>&1 && exec bash /scripts/backup.sh"]
+    entrypoint: ["/bin/sh", "-c", "apk add --no-cache curl jq bash tar coreutils > /dev/null 2>&1 && exec bash /scripts/backup.sh"]
     environment:
       - APPDATA=/data
       - BACKUP_DIR=/backups
-      - BACKUP_RETENTION_DAYS=7
+      - BACKUP_EXCLUDE_FILE=/scripts/backup-excludes.txt
+      - BACKUP_RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-28}
       - BACKUP_INTERVAL=604800
       - MACHINE_NAME=spyglass
       - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}
@@ -230,8 +231,10 @@ services:
       - TZ=${TZ}
     volumes:
       - ../scripts/backup.sh:/scripts/backup.sh:ro
+      - ../scripts/backup-excludes/machine1-plex.txt:/scripts/backup-excludes.txt:ro
       - ${APPDATA}:/data:ro
-      - ${APPDATA}/backups:/backups
+      # Point BACKUP_HOST_DIR at a NAS mount so backups survive losing this box.
+      - ${BACKUP_HOST_DIR:-${APPDATA}/backups}:/backups
     networks: [media-net]
 
   # ── Adult Content Browser ──────────────────────────────────────────────────

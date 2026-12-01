@@ -718,16 +718,22 @@ services:
     environment:
       - APPDATA=/data
       - BACKUP_DIR=/backups
-      - BACKUP_RETENTION_DAYS=7
+      - BACKUP_EXCLUDE_FILE=/scripts/backup-excludes.txt
+      - BACKUP_RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-28}
       - BACKUP_INTERVAL=604800
       - MACHINE_NAME=privateer
+      - PG_HOST=arr-postgres
+      - PG_USER=${ARR_POSTGRES_USER:-arr_admin}
+      - PGPASSWORD=${ARR_POSTGRES_PASSWORD}
       - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}
       - DISCORD_ALERTS_WEBHOOK_URL=${DISCORD_ALERTS_WEBHOOK_URL:-}
       - TZ=${TZ}
     volumes:
       - ../scripts/backup.sh:/scripts/backup.sh:ro
+      - ../scripts/backup-excludes/machine2-arr.txt:/scripts/backup-excludes.txt:ro
       - ${APPDATA}:/data:ro
-      - ${APPDATA}/backups:/backups
+      # Point BACKUP_HOST_DIR at a NAS mount so backups survive losing this box.
+      - ${BACKUP_HOST_DIR:-${APPDATA}/backups}:/backups
     networks: [arr-net]
 
   # ── Maintenance Robot ────────────────────────────────────────────────────

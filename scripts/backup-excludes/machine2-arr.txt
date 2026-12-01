@@ -1,0 +1,12 @@
+# Config backup excludes for machine2-arr (Privateer). Paths are relative to APPDATA's
+# parent, so they start with "data/". Postgres data is dumped separately via pg_dumpall.
+data/backups
+data/downloads
+data/immich
+data/filebot
+data/episode-count
+data/arr-postgres
+data/*/config/MediaCover
+data/*/config/logs
+data/*/config/*.log
+data/sabnzbd/config/Downloads
