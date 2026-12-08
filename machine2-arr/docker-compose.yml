@@ -390,7 +390,8 @@ services:
     ports: ["6969:6969"]
     volumes:
       - ${APPDATA}/whisparr/config:/config
-      - /mnt/spyglass-mirror/adult:/adult
+      # Same host dir as Stash /data (machine1-plex). Booty NAS since 2026-12-08.
+      - ${MEDIA_ROOT}/adult:/adult
       - ${DOWNLOADS_ROOT}:/downloads
     networks: [arr-net]
     healthcheck:
