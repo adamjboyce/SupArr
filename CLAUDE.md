@@ -70,6 +70,10 @@ Two more crons, added outside the deploy wizard and only discovered/relocated 20
 - `0 4` sonarr-history-trim.sh — trims Sonarr's `DownloadHistory` table >7 days old. **Active.**
 - `0 */2` arr-maintenance.sh — qBit seed purge, DownloadHistory trim (all *arrs), Commands-table cap (docker stop/TRUNCATE/docker start when >500 rows), calls ghost-cleanup.sh. **DISABLED** (commented out in root's crontab) — the Commands-table truncate's hard container bounce was confirmed as the cause of SAB's queue appearing to periodically purge itself. Root cause of the Commands backlog itself is still open. `jolly`'s crontab also ran `container-watchdog.sh --quiet` independently of root's identical entry — redundant, left as-is for now.
 
+**Spyglass** root crons (installed by `init-machine1-plex.sh` Phase 11b/11c):
+- `*/30` stash-watchdog.sh — restarts Stash if a scan job wedges
+- `*/15` tdarr-cache-guard.sh — trims oldest `tdarr-workDir*` when the transcode cache (`${APPDATA}/tdarr/transcode_cache`, root fs) passes 150 GB or free space drops under 50 GB; never touches the newest 2
+
 Any script that can `docker stop`/`TRUNCATE`/restart a production *arr container on an automated schedule needs a home in this list and a `.mal/decisions.md` entry at install time — not a personal crontab nobody else checks.
 
 ## Bazarr Setup

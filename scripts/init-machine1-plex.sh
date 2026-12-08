@@ -669,6 +669,28 @@ echo "$EXISTING_CRON" | crontab -
 chmod +x "${SUPARR_SCRIPTS}/stash-watchdog.sh" 2>/dev/null || true
 
 # ===========================================================================
+header "Phase 11c: Tdarr Cache Guard Cron"
+# ===========================================================================
+# Tdarr's transcode cache (${APPDATA}/tdarr/transcode_cache -> /temp) sits on
+# the root filesystem. Crashed/aborted jobs leave tdarr-workDir* folders
+# behind; this trims the oldest ones when the cache passes its cap or free
+# space on that filesystem drops below the floor.
+
+info "Installing Tdarr cache guard cron..."
+EXISTING_CRON=$(crontab -l 2>/dev/null || echo "")
+
+if echo "$EXISTING_CRON" | grep -qF "tdarr-cache-guard.sh"; then
+    log "  Tdarr cache guard — already installed"
+else
+    EXISTING_CRON="${EXISTING_CRON}
+*/15 * * * * TDARR_CACHE_DIR=${APPDATA}/tdarr/transcode_cache TDARR_CACHE_MAX_GB=150 TDARR_CACHE_MIN_FREE_GB=50 ${SUPARR_SCRIPTS}/tdarr-cache-guard.sh >> /var/log/tdarr-cache-guard.log 2>&1"
+    log "  Tdarr cache guard (every 15 min, 150 GB cap, 50 GB free floor) — installed"
+fi
+
+echo "$EXISTING_CRON" | crontab -
+chmod +x "${SUPARR_SCRIPTS}/tdarr-cache-guard.sh" 2>/dev/null || true
+
+# ===========================================================================
 header "Phase 12: Summary"
 # ===========================================================================
 
