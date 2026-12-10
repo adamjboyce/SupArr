@@ -18,6 +18,23 @@ release and grabs another:
                                     file was kept on purpose on 2026-12-09)
   no grab found (manual import)  -> Discord alert only
 
+Sonarr imports are also checked for the wrong episode (added 2026-12-10, after an
+audit found 115 library files filed on the wrong episode: streaming services number
+seasons differently from TVDB, and Sonarr imports by the SxxEyy in the name). When the
+release's episode title clearly names a different episode of the series, the import is
+failed the same way as a truncated one (file removed, release blocklisted, re-search).
+Fail is the default (IMPORT_CHECK_WRONG_EPISODE=fail) because without the blocklist
+Sonarr re-grabs the same misnumbered release every time the slot is searched (seen
+2026-12-10 minutes after the re-link). The known cost: a release that is itself
+mislabelled (Outlander BoMB S02E07 carries E06's title) gets failed and re-downloaded
+from another release. =alert only posts to Discord; =off disables. Manual imports are never
+judged (whoever imported by hand chose the episode; their source names are often the old
+library filename). "Clearly": the
+release text matches that episode's title at >= 0.75 (both ways: most of the title is in
+the release, and most of the release text is that title), and beats every other title,
+the target's included, by >= 0.25. Releases with no episode title, multi-episode
+releases, and targets titled TBA are not judged.
+
 What counts as truncated (definitive, header-only reads):
   MKV/WEBM: the EBML Segment's declared size runs past end of file
   MP4/M4V/MOV: the mdat box runs past end of file
@@ -43,6 +60,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -76,6 +94,9 @@ ARRS = {
                  "item": "movie"},
 }
 VIDEO_EXT = {"mkv", "webm", "mp4", "m4v", "mov"}
+TITLE_MATCH = 0.75     # release text vs the episode it names
+TITLE_MARGIN = 0.25    # lead over every other title, the target's included
+WRONG_EPISODE = os.environ.get("IMPORT_CHECK_WRONG_EPISODE", "fail")   # fail | alert | off
 
 
 # ---------------------------------------------------------------- truncation scan
@@ -234,6 +255,16 @@ class Arr:
                 break
         return out
 
+    def wrong_episode(self, rec: dict, cache: dict) -> dict | None:
+        """Sonarr only: the episode this import's release names, when it is not the one it was filed on."""
+        ep = self.call("GET", f"/episode/{rec['episodeId']}")
+        sid = (ep or {}).get("seriesId")
+        if not sid:
+            return None
+        if sid not in cache:
+            cache[sid] = self.call("GET", f"/episode?seriesId={sid}") or []
+        return names_other_episode(rec.get("sourceTitle") or "", ep, cache[sid])
+
     def current_file(self, rec: dict, item: str) -> dict | None:
         if item == "episode":
             ep = self.call("GET", f"/episode/{rec['episodeId']}?includeEpisodeFile=true")
@@ -255,6 +286,66 @@ class Arr:
             if r.get("eventType") == "grabbed" and r.get("downloadId") == did and r.get(key) == rec.get(key):
                 return r
         return None
+
+
+# ---------------------------------------------------------------- wrong-episode check
+_STOP = set("the a an and of to in on at for vs is with part pt".split())
+_QUALITY = re.compile(r"^(\d{3,4}[pi]|4k|uhd|web|webrip|web-dl|webdl|hdtv|bluray|blu-ray|bdrip|dvdrip|amzn|nf|hmax|max|dsnp"
+                      r"|hulu|pcok|atvp|pmtp|cr|multi|dual|proper|repack|rerip|internal|aac\d?|ddp\d?|dd\d?|eac3|ac3"
+                      r"|h|x26[45]|h26[45]|hevc|avc|ntsc|pal|dvd|10bit|hdr|dv|sdr|mkv|mp4)$", re.I)
+_MARKER = re.compile(r"(?i)(?:^|[^a-z0-9])s\d{1,2}e\d{1,4}((?:-?e\d{1,4})*)(?=[^a-z0-9]|$)")
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower().replace("'", "").replace("\u2019", ""))
+
+
+def release_episode_words(release: str) -> list[str] | None:
+    """The episode-title words of a single-episode release ("Show.S03E04.The.Man.from.Jupiter.1080p..."
+    -> [the, man, from, jupiter]). None when there is no SxxEyy marker or the release spans episodes."""
+    m = _MARKER.search(release)
+    if not m or m.group(1):
+        return None
+    out = []
+    for w in re.split(r"[ ._\-\[\]()]+", release[m.end():]):
+        if not w:
+            continue
+        if _QUALITY.match(w):
+            break
+        out.append(w)
+    return _words(" ".join(out))
+
+
+def title_score(rel: list[str], title: str) -> float:
+    """min(how much of the title is in the release text, how much of the release text is the title)."""
+    tw = [w for w in _words(re.sub(r"\(\d{4}\)", " ", title)) if w not in _STOP]   # "Orlando (2017) - Hour 1"
+    rk = [w for w in rel if w not in _STOP]
+    if not tw or not rk:
+        return 0.0
+    rs, ts = set(rel), set(tw)
+    return min(sum(w in rs for w in tw) / len(tw), sum(w in ts for w in rk) / len(rk))
+
+
+def names_other_episode(release: str, target: dict, episodes: list[dict]) -> dict | None:
+    """The episode the release clearly names when that is not the target, else None."""
+    if not (target.get("title") or "").strip() or target["title"].strip().upper() == "TBA":
+        return None
+    rel = release_episode_words(release)
+    if not rel:
+        return None
+    # Candidates: the target's season and Specials. Shows reuse names across seasons (Antiques
+    # Roadshow returns to Orlando in S12 and S21), so another regular season is never the answer.
+    pool = [e for e in episodes if e.get("seasonNumber") in (0, target.get("seasonNumber"))]
+    scored = sorted(((title_score(rel, e["title"]), e) for e in pool
+                     if (e.get("title") or "").strip() and e["title"].strip().upper() != "TBA"),
+                    key=lambda t: -t[0])
+    if not scored:
+        return None
+    best, ep = scored[0]
+    runner = scored[1][0] if len(scored) > 1 else 0.0
+    if ep["id"] == target["id"] or best < TITLE_MATCH or best - runner < TITLE_MARGIN:
+        return None
+    return ep
 
 
 def parse_date(s: str) -> datetime:
@@ -337,7 +428,28 @@ def run() -> int:
             log.warning("%s: history unavailable (%s)", name, e)
             continue
         checked_paths: set[str] = set()
+        series_eps: dict = {}
         n_ok = n_skip = 0
+
+        def fail(rec, cur, title, reason) -> bool:
+            """Fail the grab behind this import. False when held back by the cap (retry next run)."""
+            nonlocal actions, capped
+            grab = arr.grab_for(rec, cfg["item"])
+            if not grab:
+                notes.append(f"⚠️ {name}: {title} is {reason} but has no grab record (manual import?), "
+                             f"left in place. `{cur['path']}`")
+                return True
+            if actions >= MAX_ACTIONS:
+                capped = True
+                return False
+            actions += 1
+            verb = "WOULD fail" if DRY_RUN else "Failed"
+            if not DRY_RUN:
+                arr.call("DELETE", f"/{cur['kind']}/{cur['id']}")
+                arr.call("POST", f"/history/failed/{grab['id']}")
+            notes.append(f"🔁 {name}: {verb} {title}: {reason}. "
+                         f"File removed, release blocklisted, searching again. `{cur['path']}`")
+            return True
         for rec in reversed(recs):  # oldest first
             if rec["id"] in done:
                 continue
@@ -361,31 +473,27 @@ def run() -> int:
                 if os.path.getsize(host) != s1:
                     mark = False  # still changing; look again next run
                     continue
+                title = rec.get("sourceTitle", "?")
+                if cfg["item"] == "episode" and WRONG_EPISODE in ("alert", "fail") and rec.get("downloadId") \
+                        and arr.grab_for(rec, cfg["item"]):
+                    other = arr.wrong_episode(rec, series_eps)
+                    if other:
+                        reason = (f"filed on the wrong episode (release names S{other['seasonNumber']:02d}"
+                                  f"E{other['episodeNumber']:02d} \"{other['title']}\")")
+                        if WRONG_EPISODE == "fail":
+                            mark = fail(rec, cur, title, reason)
+                            continue
+                        notes.append(f"🔀 {name}: {title} may be {reason}. Kept; check it and move it if "
+                                     f"so. `{cur['path']}`")
                 status, pct = scan(host)
                 if status != "TRUNCATED":
                     n_ok += 1
                     continue
-                title = rec.get("sourceTitle", "?")
                 if pct >= FAIL_BELOW_PCT:
                     notes.append(f"⚠️ {name}: {title} is truncated ({pct:.1f}% complete), "
                                  f"kept: above the {FAIL_BELOW_PCT:.0f}% auto-fail line. `{cur['path']}`")
                     continue
-                grab = arr.grab_for(rec, cfg["item"])
-                if not grab:
-                    notes.append(f"⚠️ {name}: {title} is truncated ({pct:.1f}% complete) but has no grab "
-                                 f"record (manual import?), left in place. `{cur['path']}`")
-                    continue
-                if actions >= MAX_ACTIONS:
-                    capped = True
-                    mark = False
-                    continue
-                actions += 1
-                verb = "WOULD fail" if DRY_RUN else "Failed"
-                if not DRY_RUN:
-                    arr.call("DELETE", f"/{cur['kind']}/{cur['id']}")
-                    arr.call("POST", f"/history/failed/{grab['id']}")
-                notes.append(f"🔁 {name}: {verb} {title}: truncated ({pct:.1f}% complete). "
-                             f"File removed, release blocklisted, searching again. `{cur['path']}`")
+                mark = fail(rec, cur, title, f"truncated ({pct:.1f}% complete)")
             except (urllib.error.URLError, OSError, KeyError, ValueError) as e:
                 log.warning("%s: history %s: %s", name, rec.get("id"), e)
                 mark = False
