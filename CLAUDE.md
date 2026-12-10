@@ -55,7 +55,7 @@ All wired end-to-end (wizard → .env → init script):
 
 ## System Crons (Phase 8g)
 
-9 crons installed during deploy, all in root's crontab on Privateer:
+10 crons installed during deploy, all in root's crontab on Privateer:
 - `*/15` disk_guard.sh — pause downloads when NVMe low
 - `*/30` arr-health-monitor.sh — service health checks
 - `*/30` auto-import.py — force-import stuck items
@@ -65,6 +65,7 @@ All wired end-to-end (wizard → .env → init script):
 - `15 5` container-watchdog.sh — post-Watchtower recovery
 - `0 6 */3` arr-trakt-refresh.sh — keep Trakt tokens alive
 - `0 */6` queue-cleanup.sh — purge stale items
+- `7,22,37,52` import-check.py — scans files imported in the last 48h (Sonarr/Radarr/Whisparr) for structural truncation; <90% complete → deletes the file record + marks the grab failed (blocklist + re-search), ≥90% or manual import → Discord alert only; max 5 fails/run. Added 2026-12-09, see `.mal/decisions.md`. Tests: `python3 tests/test_import_check.py`
 
 Two more crons, added outside the deploy wizard and only discovered/relocated 2026-08-12 (were sitting in jolly's personal crontab, undocumented — see `.mal/lessons-learned.md` 2026-08-12):
 - `0 4` sonarr-history-trim.sh — trims Sonarr's `DownloadHistory` table >7 days old. **Active.**

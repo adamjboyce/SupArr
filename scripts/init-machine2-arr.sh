@@ -2277,6 +2277,11 @@ add_cron "auto-import.py" \
     "*/30 * * * * python3 ${SUPARR_SCRIPTS}/auto-import.py >> /var/log/suparr-auto-import.log 2>&1" \
     "Auto-import stuck items (every 30 min)"
 
+# --- Import check: fail truncated imports so the arr blocklists + re-grabs (2026-12-09) ---
+add_cron "import-check.py" \
+    "7,22,37,52 * * * * python3 ${SUPARR_SCRIPTS}/import-check.py >> /var/log/suparr-import-check.log 2>&1" \
+    "Import completeness check (every 15 min)"
+
 # --- Container watchdog: recover dead containers after Watchtower ---
 add_cron "container-watchdog.sh" \
     "15 5 * * * ${SUPARR_SCRIPTS}/container-watchdog.sh >> /var/log/container-watchdog.log 2>&1" \
