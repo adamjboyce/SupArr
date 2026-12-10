@@ -1,27 +1,34 @@
 #!/usr/bin/env python3
-"""Remove completed usenet downloads that have provably been imported.
+"""Remove completed downloads that have provably been imported.
 
-SABnzbd completes into /mnt/downloads/usenet/<job>. Sonarr/Radarr import in copy
-mode, so every imported job stays behind as a duplicate of a library file.
-download-cleanup.sh was pointed at /mnt/downloads/usenet/complete, which never
-existed, so nothing was ever cleaned (6.3 TB, 2,230 entries on 2026-12-10).
+    completed-cleanup.py --client usenet    [--apply [--junk]]
+    completed-cleanup.py --client torrents  [--apply [--junk]]
 
-A job is deleted only with proof it was imported, AND only when it's older than
-MIN_AGE_DAYS and not in SABnzbd's queue. Proof is any one of:
-  1. an arr import event whose downloadId is this job's SABnzbd nzo_id
-  2. every media file (video/audio/book, >= 20 MB) in the job has its own proof:
-     an arr import event whose droppedPath is that file, or a library file of the
-     identical byte size (a copy-mode import leaves exactly that)
-  3. the job's name is the recorded release (sceneName / originalFilePath) of at
-     least as many library files as the job holds media files. Survives Tdarr
-     re-encodes, which change the size.
-Everything else is kept and listed: unproven jobs for a human, junk-only jobs
-(no media file at all: par2/nfo/sample leftovers) and SABnzbd's abandoned
-_UNPACK_ folders under their own headings.
+usenet:   SABnzbd completes into /mnt/downloads/usenet/<job>. The arrs import in
+          copy mode, so every imported job stays behind as a duplicate.
+torrents: qBittorrent completes into /mnt/downloads/torrents/complete/<name>.
+          The arrs remove a torrent themselves once it is imported AND has
+          finished seeding (removeCompletedDownloads); this catches what they
+          leave behind: finished torrents they lost track of, and files on disk
+          that no torrent owns any more.
 
-Default is a dry run that writes the full plan to PLAN_FILE. Delete with:
-    python3 usenet-cleanup.py --apply              # imported jobs only
-    python3 usenet-cleanup.py --apply --junk       # plus junk-only jobs
+An entry is deleted only with proof it was imported, and only when it's older
+than MIN_AGE_DAYS and not still active in the client. Proof is any one of:
+  1. an arr import event whose downloadId is this entry's SABnzbd nzo_id or
+     qBittorrent info-hash
+  2. every media file in it has its own proof: an arr import event whose
+     droppedPath is that file, or a library file of the identical byte size
+     (a copy-mode import leaves exactly that)
+  3. its name is the recorded release (sceneName / originalFilePath) of at least
+     as many library files as it holds media files (survives Tdarr re-encodes)
+Media = video >= 20 MB (smaller video is samples/extras), or audio/book files
+>= 100 KB. Everything else is kept and listed: unproven entries for a human,
+junk (no media file at all: par2/nfo/sample leftovers), SABnzbd _UNPACK_
+leftovers, and torrents still downloading or seeding.
+
+A torrent that is still in qBittorrent is removed through its API (with its
+files), so qBittorrent never points at missing data. Default is a dry run that
+writes the full plan to the PLAN file.
 """
 from __future__ import annotations
 
@@ -34,18 +41,35 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 APPLY = "--apply" in sys.argv
 JUNK = "--junk" in sys.argv
-USENET = os.environ.get("USENET_DIR", "/mnt/downloads/usenet")
-MIN_AGE_DAYS = float(os.environ.get("USENET_CLEANUP_MIN_AGE_DAYS", "7"))
-MIN_MEDIA_BYTES = 20 * 1024 * 1024
-PLAN_FILE = os.environ.get("USENET_CLEANUP_PLAN", "/var/lib/suparr/usenet-cleanup-plan.tsv")
-MAX_DELETE_TB = float(os.environ.get("USENET_CLEANUP_MAX_TB", "8"))  # refuse absurd runs
-MEDIA_EXT = {"mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg", "flv",
-             "flac", "mp3", "m4a", "m4b", "aac", "ogg", "opus", "wav", "alac", "ape", "wv", "epub", "pdf",
-             "mobi", "azw3", "cbz", "cbr"}
+CLIENT = sys.argv[sys.argv.index("--client") + 1] if "--client" in sys.argv[:-1] else ""
+DOWNLOADS = os.environ.get("DOWNLOADS_DIR", "/mnt/downloads")
+CLIENT_DIR = {"usenet": "usenet", "torrents": "torrents/complete"}
+ROOT = os.path.join(DOWNLOADS, CLIENT_DIR.get(CLIENT, "usenet"))
+MIN_AGE_DAYS = float(os.environ.get("CLEANUP_MIN_AGE_DAYS", "7"))
+PLAN_FILE = os.environ.get("CLEANUP_PLAN", f"/var/lib/suparr/{CLIENT or 'usenet'}-cleanup-plan.tsv")
+MAX_DELETE_TB = float(os.environ.get("CLEANUP_MAX_TB", "8"))  # refuse absurd runs
+QBIT_API = os.environ.get("QBIT_API", "http://localhost:8080/api/v2")
+VIDEO_EXT = {"mkv", "mp4", "m4v", "avi", "mov", "wmv", "ts", "m2ts", "webm", "mpg", "mpeg", "flv"}
+OTHER_MEDIA_EXT = {"flac", "mp3", "m4a", "m4b", "aac", "ogg", "opus", "wav", "alac", "ape", "wv", "dsf",
+                   "epub", "pdf", "mobi", "azw3", "cbz", "cbr"}
+MIN_VIDEO_BYTES = 20 * 1024 * 1024     # smaller video = sample/extra
+MIN_OTHER_BYTES = 100 * 1024           # a 2:30 128 kbps track is ~2.4 MB; never count it as junk
+# 2026-12-10: a single 20 MB floor for every type made whole music albums look empty
+# ("junk"); three albums were deleted, one of which was not in the library.
+
+
+def is_media(name: str, size: int) -> bool:
+    ext = name.lower().rsplit(".", 1)[-1]
+    if "sample" in name.lower():
+        return False
+    if ext in VIDEO_EXT:
+        return size >= MIN_VIDEO_BYTES
+    return ext in OTHER_MEDIA_EXT and size >= MIN_OTHER_BYTES
 ARRS = {  # name: (base, import event types)
     "sonarr": ("http://localhost:8989/api/v3", {"downloadFolderImported"}),
     "radarr": ("http://localhost:7878/api/v3", {"downloadFolderImported"}),
@@ -101,9 +125,9 @@ print(json.dumps({"history": [{"nzo_id": s["nzo_id"], "storage": s.get("storage"
 '''
 
 
-def job_of(container_path: str, usenet_container: str) -> str | None:
+def job_of(container_path: str, root_container: str) -> str | None:
     """'/downloads/usenet/<job>/x/y.mkv' -> '<job>'"""
-    pre = usenet_container.rstrip("/") + "/"
+    pre = root_container.rstrip("/") + "/"
     if not container_path.startswith(pre):
         return None
     return container_path[len(pre):].split("/", 1)[0]
@@ -122,7 +146,7 @@ def walk_sizes(roots: list[str]) -> set[int]:
                             stack.append(e.path)
                         elif e.is_file(follow_symlinks=False):
                             sz = e.stat(follow_symlinks=False).st_size
-                            if sz >= MIN_MEDIA_BYTES:
+                            if is_media(e.name, sz):
                                 sizes.add(sz)
                     except OSError:
                         pass
@@ -136,8 +160,7 @@ def scan_job(path: str):
     total, newest, media = 0, 0.0, []
     if os.path.isfile(path):
         st = os.stat(path)
-        ext = path.lower().rsplit(".", 1)[-1]
-        return st.st_size, st.st_mtime, ([(path, st.st_size)] if ext in MEDIA_EXT and st.st_size >= MIN_MEDIA_BYTES else [])
+        return st.st_size, st.st_mtime, ([(path, st.st_size)] if is_media(os.path.basename(path), st.st_size) else [])
     for dp, dn, fn in os.walk(path):
         for f in fn:
             try:
@@ -146,31 +169,69 @@ def scan_job(path: str):
                 continue
             total += st.st_size
             newest = max(newest, st.st_mtime)
-            if f.lower().rsplit(".", 1)[-1] in MEDIA_EXT and st.st_size >= MIN_MEDIA_BYTES \
-                    and "sample" not in f.lower():
+            if is_media(f, st.st_size):
                 media.append((os.path.join(dp, f), st.st_size))
         newest = max(newest, os.stat(dp).st_mtime)
     return total, newest, media
 
 
+def container_root(m: dict[str, str]) -> str | None:
+    """Where ROOT appears inside a container, from its mounts."""
+    for dst, src in sorted(m.items(), key=lambda kv: -len(kv[1])):
+        src = src.rstrip("/")
+        if ROOT == src or ROOT.startswith(src + "/"):
+            return dst.rstrip("/") + ROOT[len(src):]
+    return None
+
+
+def qbit(path: str, data: dict | None = None):
+    body = urllib.parse.urlencode(data).encode() if data is not None else None
+    with urllib.request.urlopen(urllib.request.Request(QBIT_API + path, data=body), timeout=120) as r:
+        t = r.read()
+        return json.loads(t) if t[:1] in (b"[", b"{") else t
+
+
+def client_state():
+    """-> (ids_by_entry {entry: set(download ids)}, active {entry: reason}, owned {entry: torrent hash})"""
+    ids_by_entry: dict[str, set[str]] = collections.defaultdict(set)
+    active: dict[str, str] = {}
+    owned: dict[str, str] = {}
+    if CLIENT == "usenet":
+        sab = json.loads(docker("exec", "-i", "sabnzbd", "python3", "-", stdin=SAB_DUMP))
+        root_c = container_root(mounts("sabnzbd")) or "/downloads/usenet"
+        for s in sab["history"]:
+            j = job_of(s["storage"], root_c)
+            if j:
+                ids_by_entry[j].add(s["nzo_id"].upper())
+        for s in sab["queue"]:
+            active[s["filename"]] = "in SABnzbd queue"
+        log(f"SABnzbd: {len(sab['history'])} history entries, {len(sab['queue'])} queued")
+    else:
+        torrents = qbit("/torrents/info?filter=all")
+        root_c = container_root(mounts("qbittorrent")) or "/downloads/torrents/complete"
+        done = {"stoppedUP", "pausedUP"}
+        for t in torrents:
+            j = job_of(t.get("content_path") or "", root_c) or (t["name"] if t.get("save_path", "").rstrip("/") == root_c else None)
+            if not j:
+                continue
+            ids_by_entry[j].add(t["hash"].upper())
+            owned[j] = t["hash"]
+            if t["state"] not in done:
+                active[j] = f"torrent {t['state']} ({t['progress'] * 100:.0f}%)"
+        log(f"qBittorrent: {len(torrents)} torrents, {len(active)} still downloading/seeding")
+    return ids_by_entry, active, owned
+
+
 def main() -> int:
-    if not os.path.isdir(USENET) or not any(os.scandir(USENET)):
-        log(f"{USENET} missing or empty (NFS down?); nothing to do")
+    if CLIENT not in CLIENT_DIR:
+        print(__doc__)
+        return 64
+    if not os.path.isdir(ROOT) or not os.path.isdir(DOWNLOADS) or not any(os.scandir(DOWNLOADS)):
+        log(f"{ROOT} missing or downloads share empty (NFS down?); nothing to do")
         return 1
+    ids_by_entry, active, owned = client_state()
 
-    # --- SABnzbd: storage path -> nzo_id, and what's still queued
-    sab = json.loads(docker("exec", "-i", "sabnzbd", "python3", "-", stdin=SAB_DUMP))
-    sab_mounts = mounts("sabnzbd")
-    usenet_c = next((dst for dst, src in sab_mounts.items() if src.rstrip("/") == USENET.rstrip("/")), "/downloads/usenet")
-    nzo_by_job: dict[str, set[str]] = collections.defaultdict(set)
-    for s in sab["history"]:
-        j = job_of(s["storage"], usenet_c)
-        if j:
-            nzo_by_job[j].add(s["nzo_id"])
-    queued_names = {s["filename"] for s in sab["queue"]}
-    log(f"SABnzbd: {len(sab['history'])} history entries, {len(sab['queue'])} queued")
-
-    # --- arr import history: downloadIds and dropped job folders; library roots
+    # --- arr import history: downloadIds, imported source files; library roots + release names
     imported_ids: set[str] = set()
     dropped_files: set[str] = set()          # host paths of imported source files
     scene_count: collections.Counter = collections.Counter()  # release name -> library files
@@ -181,11 +242,9 @@ def main() -> int:
             log(f"{name}: not available, skipped")
             continue
         m = mounts(name)
-        arr_usenet = next((dst for dst, src in m.items() if src.rstrip("/") == USENET.rstrip("/")),
-                          next((dst + "/usenet" for dst, src in m.items()
-                                if src.rstrip("/") == os.path.dirname(USENET.rstrip("/"))), None))
+        arr_root = container_root(m)
         for dst, src in m.items():
-            if dst != "/config" and not dst.startswith("/downloads") and not src.startswith(os.path.dirname(USENET)):
+            if dst != "/config" and not dst.startswith("/downloads") and not src.startswith(DOWNLOADS):
                 lib_roots.add(src)
         n = 0
         for page in range(1, 500):
@@ -198,19 +257,18 @@ def main() -> int:
                     continue
                 n += 1
                 if r.get("downloadId"):
-                    imported_ids.add(r["downloadId"])
+                    imported_ids.add(r["downloadId"].upper())
                 dp = (r.get("data") or {}).get("droppedPath") or ""
-                if arr_usenet and job_of(dp, arr_usenet):
-                    dropped_files.add(os.path.join(USENET, dp[len(arr_usenet.rstrip("/")) + 1:]))
+                if arr_root and job_of(dp, arr_root):
+                    dropped_files.add(os.path.join(ROOT, dp[len(arr_root.rstrip("/")) + 1:]))
         log(f"{name}: {n} import events")
-        # release names the library files came from
         files = []
         try:
             if name == "sonarr":
                 for sr in get(base, key, "/series"):
                     files += get(base, key, f"/episodefile?seriesId={sr['id']}")
             elif name in ("radarr", "whisparr"):
-                files = [m["movieFile"] for m in get(base, key, "/movie") if m.get("movieFile")]
+                files = [mv["movieFile"] for mv in get(base, key, "/movie") if mv.get("movieFile")]
         except (urllib.error.URLError, OSError) as ex:
             log(f"{name}: file list unavailable ({ex})")
         for f in files:
@@ -220,26 +278,28 @@ def main() -> int:
                     scene_count[v] += 1
         if files:
             log(f"{name}: {len(files)} library file records")
-    lib_roots.discard(os.path.dirname(USENET.rstrip("/")))
     # /mnt/media/downloads is the same share as /mnt/downloads: never count it as library
-    lib_roots = {r for r in lib_roots if os.path.realpath(r) != os.path.realpath(os.path.dirname(USENET.rstrip("/")))}
+    lib_roots = {r for r in lib_roots if os.path.realpath(r) != os.path.realpath(DOWNLOADS)
+                 and not os.path.realpath(r).startswith(os.path.realpath(DOWNLOADS) + "/")
+                 and os.path.basename(r.rstrip("/")) != "downloads"}
     log(f"library roots: {sorted(lib_roots)}")
     t0 = time.time()
     lib_sizes = walk_sizes(sorted(lib_roots))
     log(f"library: {len(lib_sizes)} distinct media sizes indexed in {time.time() - t0:.0f}s")
 
-    # --- classify every entry under usenet/
+    # --- classify every entry under ROOT
     now = time.time()
     plan = []
-    for e in sorted(os.scandir(USENET), key=lambda x: x.name):
+    for e in sorted(os.scandir(ROOT), key=lambda x: x.name):
         total, newest, media = scan_job(e.path)
         age_d = (now - newest) / 86400 if newest else 9999
-        if e.name in queued_names or any(e.name.startswith(q) for q in queued_names if q):
-            cat, why = "keep-active", "in SABnzbd queue"
+        act = active.get(e.name) or next((v for k, v in active.items() if k and e.name.startswith(k)), None)
+        if act:
+            cat, why = "keep-active", act
         elif age_d < MIN_AGE_DAYS:
             cat, why = "keep-new", f"{age_d:.1f} days old"
-        elif nzo_by_job.get(e.name, set()) & imported_ids:
-            cat, why = "imported", "arr imported this SAB job"
+        elif ids_by_entry.get(e.name, set()) & imported_ids:
+            cat, why = "imported", f"arr imported this {'torrent' if CLIENT == 'torrents' else 'SAB job'}"
         elif media and all(p in dropped_files or sz in lib_sizes for p, sz in media):
             n_drop = sum(1 for p, _ in media if p in dropped_files)
             cat, why = "imported", (f"{len(media)} media file(s): {n_drop} in arr import history, "
@@ -253,6 +313,8 @@ def main() -> int:
         else:
             hit = sum(1 for p, sz in media if p in dropped_files or sz in lib_sizes)
             cat, why = "keep-unproven", f"{hit}/{len(media)} media files proven"
+        if e.name in owned and cat in ("imported", "junk"):
+            why += f"; torrent {owned[e.name][:8]} removed via qBittorrent"
         plan.append((cat, total, age_d, e.name, why))
 
     os.makedirs(os.path.dirname(PLAN_FILE), exist_ok=True)
@@ -266,7 +328,7 @@ def main() -> int:
         agg[cat][0] += 1
         agg[cat][1] += total
     for cat, (n, b) in agg.items():
-        log(f"{cat:14} {n:5} entries {b / 1e12:7.2f} TB")
+        log(f"{cat:16} {n:5} entries {b / 1e12:7.2f} TB")
     log(f"full plan: {PLAN_FILE}")
 
     targets = [p for p in plan if p[0] == "imported" or (JUNK and p[0] == "junk")]
@@ -275,18 +337,29 @@ def main() -> int:
         log(f"DRY RUN: would delete {len(targets)} entries, {tb:.2f} TB (add --apply{' --junk' if not JUNK else ''})")
         return 0
     if tb > MAX_DELETE_TB:
-        log(f"REFUSING: {tb:.2f} TB exceeds USENET_CLEANUP_MAX_TB={MAX_DELETE_TB}")
+        log(f"REFUSING: {tb:.2f} TB exceeds CLEANUP_MAX_TB={MAX_DELETE_TB}")
         return 2
     freed, n = 0, 0
     for cat, total, age, name, why in targets:
-        p = os.path.join(USENET, name)
-        if os.path.realpath(os.path.dirname(p)) != os.path.realpath(USENET):
-            continue  # never outside usenet/
+        p = os.path.join(ROOT, name)
+        if os.path.realpath(os.path.dirname(p)) != os.path.realpath(ROOT):
+            continue  # never outside ROOT
         try:
-            shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
+            if name in owned:
+                qbit("/torrents/delete", {"hashes": owned[name], "deleteFiles": "true"})
+                for _ in range(30):            # qBittorrent deletes asynchronously
+                    if not os.path.exists(p):
+                        break
+                    time.sleep(1)
+                if os.path.exists(p):
+                    log(f"qBittorrent did not remove {name}; left in place")
+                    continue
+            else:
+                shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
             freed += total
             n += 1
-        except OSError as ex:
+            log(f"deleted [{cat}] {name}")
+        except (OSError, urllib.error.URLError) as ex:
             log(f"could not delete {name}: {ex}")
     log(f"deleted {n} entries, freed {freed / 1e12:.2f} TB")
     return 0

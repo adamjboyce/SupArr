@@ -61,7 +61,7 @@ All wired end-to-end (wizard → .env → init script):
 - `*/30` auto-import.py — force-import stuck items
 - `*/30` container-watchdog.sh --quiet — silent recovery
 - `10 3` missing-search.sh — search for wanted content
-- `0 4` download-cleanup.sh — torrents/complete >14d, dead usenet-incomplete >48h, stalled/seeded torrents, and usenet/ via `usenet-cleanup.py --apply --junk` (deletes only jobs proven imported + par2/nfo junk; cap 1 TB/run; plan at `/var/lib/suparr/usenet-cleanup-plan.tsv`). Dry run: `sudo python3 /opt/suparr/scripts/usenet-cleanup.py`
+- `0 4` download-cleanup.sh — dead usenet-incomplete >48h, stalled incomplete torrents >7d, and completed downloads (usenet/ and torrents/complete/) via `completed-cleanup.py --client usenet|torrents --apply --junk`: deletes only entries PROVEN imported (download id / source file in arr history, identical-size library copy, or recorded source release) + no-media junk; torrents still in qBit go through its API; cap 1 TB/run per client; plans at `/var/lib/suparr/{usenet,torrents}-cleanup-plan.tsv`. Dry run: `sudo python3 /opt/suparr/scripts/completed-cleanup.py --client torrents`. Tests: `python3 tests/test_completed_cleanup.py`
 - `15 5` container-watchdog.sh — post-Watchtower recovery
 - `0 6 */3` arr-trakt-refresh.sh — keep Trakt tokens alive
 - `0 */6` queue-cleanup.sh — purge stale items
