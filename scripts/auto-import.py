@@ -26,7 +26,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import urllib.error
+import urllib.request
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -44,6 +47,12 @@ DRY_RUN = "--dry-run" in sys.argv
 # Container-side mount for download clients in every *arr. Imports from anywhere
 # else (i.e. the library) are refused, see execute_import.
 DOWNLOADS_PREFIX = "/downloads/"
+# Host side of that mount (same for every arr on Privateer: /mnt/downloads:/downloads).
+DOWNLOADS_HOST = os.environ.get("AUTO_IMPORT_DOWNLOADS_HOST", "/mnt/downloads")
+# Repeated-failure tracking (2026-12-10): 60 items failed 350 sweeps in a row with no alert.
+STATE_FILE = os.environ.get("AUTO_IMPORT_STATE", "/var/lib/suparr/auto-import-failures.json")
+ALERT_AFTER_FAILS = int(os.environ.get("AUTO_IMPORT_ALERT_AFTER", "6"))  # 6 sweeps = 3 h
+COMPOSE_DIR = os.environ.get("COMPOSE_DIR", "/opt/suparr/machine2-arr")
 
 
 # ================================================================
@@ -86,6 +95,7 @@ class ImportAction:
     download_id: str
     entity_id: int | None  # movieId, seriesId, artistId
     reason: str
+    output_path: str = ""
 
 
 def get_api_key(arr_name: str) -> str | None:
@@ -203,6 +213,7 @@ def scan_queue(arr_name: str, config: dict, api_key: str) -> list[ImportAction]:
                 download_id=download_id,
                 entity_id=entity_id,
                 reason=issue,
+                output_path=first.get("outputPath") or "",
             ))
         elif issue == "not_upgrade":
             actions.append(ImportAction(
@@ -268,6 +279,39 @@ def release_matches_entity(release_title: str, names: list[str]) -> bool:
     return any(_contains_run(rel, _core_title(n)) for n in names if n)
 
 
+def _title_segments(title: str) -> list[list[str]]:
+    """'New York - Hudson Valley' -> [[new, york], [hudson, valley]]; 'Harbin, China' -> [[harbin], [china]].
+    Each segment of 4+ letters counts on its own: release names often carry only part of it."""
+    segs = [_core_title(x) for x in re.split(r"\s+-\s+|[:,;/]", title or "")]
+    return [t for t in segs if t and len("".join(t)) >= 4]
+
+
+def names_episode(release_tokens: list[str], title: str) -> bool:
+    return any(_contains_run(release_tokens, seg) for seg in _title_segments(title))
+
+
+def wrong_episode_title(release_title: str, target_titles: list[str], other_titles: list[str],
+                        series_title: str = "") -> str | None:
+    """Return the other episode's title when the release names it and not the target.
+    Releases with no episode title at all pass (MAFS-style S05E22.1080p...)."""
+    # Only the part after the episode marker carries an episode title
+    # ("Show.S06E04.Hudson.Valley.1080p"). Without a marker there's nothing to judge.
+    m = re.search(r"(?i)(?:^|[^a-z0-9])s\d{1,2}e\d{1,3}(?:e\d{1,3})*(?=[^a-z0-9]|$)", release_title)
+    if not m:
+        return None
+    rel = _tokens(release_title[m.end():])
+    if any(names_episode(rel, t) for t in target_titles):
+        return None
+    # A segment that's just the show's name ("Survivor: Tocantins Preview" -> "Survivor")
+    # says nothing about which episode this is.
+    series = set(_core_title(series_title))
+    for t in other_titles:
+        segs = [g for g in _title_segments(t) if not set(g) <= series]
+        if any(_contains_run(rel, g) for g in segs):
+            return t
+    return None
+
+
 def entity_names(config: dict, api_key: str, arr: str, entity_id: int | None) -> list[str]:
     if not entity_id or arr not in ("sonarr", "radarr"):
         return []
@@ -280,7 +324,7 @@ def entity_names(config: dict, api_key: str, arr: str, entity_id: int | None) ->
     return names
 
 
-def execute_import(config: dict, api_key: str, action: ImportAction) -> bool:
+def execute_import(config: dict, api_key: str, action: ImportAction) -> tuple[bool, str]:
     """Execute a manual import for a blocked download."""
     entity_id = action.entity_id
 
@@ -295,7 +339,7 @@ def execute_import(config: dict, api_key: str, action: ImportAction) -> bool:
         f"/manualimport?downloadId={action.download_id}&filterExistingFiles=true",
     )
     if not preview or not isinstance(preview, list):
-        return False
+        return False, "preview_empty"
 
     # Hard guard: only ever import files that live under the downloads mount.
     unsafe = [i.get("path", "") for i in preview
@@ -303,7 +347,7 @@ def execute_import(config: dict, api_key: str, action: ImportAction) -> bool:
     if unsafe:
         log.error("%s: REFUSING import of %s, preview returned %d path(s) outside %s, e.g. %s",
                   action.arr, action.title[:70], len(unsafe), DOWNLOADS_PREFIX, unsafe[0][:120])
-        return False
+        return False, "refused: preview path outside /downloads"
 
     # Name check (2026-11-30): only force a matched-by-ID import when the release
     # name contains the show's/movie's own title. Otherwise leave it for a human.
@@ -312,7 +356,22 @@ def execute_import(config: dict, api_key: str, action: ImportAction) -> bool:
         if not names or not release_matches_entity(action.title, names):
             log.warning("%s: HOLD %s, release name doesn't contain %r (or an alias); left for manual import",
                         action.arr, action.title[:70], names[0] if names else entity_id)
-            return False
+            return False, "held: release name doesn't contain the title"
+
+    # Episode-title check (2026-12-10): Pluto releases of No Reservations number S06 differently
+    # from TVDB ("S06E04.Hudson.Valley" is TVDB S06E05). If the release names another episode
+    # of the series and not the one it would be filed under, hold it for a human.
+    if action.arr == "sonarr" and entity_id:
+        targets = [e.get("title", "") for item in preview for e in item.get("episodes", [])]
+        target_ids = {e.get("id") for item in preview for e in item.get("episodes", [])}
+        all_eps = api_call(config["base"], api_key, f"/episode?seriesId={entity_id}") or []
+        others = [e.get("title", "") for e in all_eps if isinstance(e, dict) and e.get("id") not in target_ids]
+        series_title = (preview[0].get("series") or {}).get("title", "") if preview else ""
+        clash = wrong_episode_title(action.title, targets, others, series_title)
+        if targets and clash:
+            log.warning("%s: HOLD %s, release names episode %r but would be filed as %r",
+                        action.arr, action.title[:70], clash, targets[0])
+            return False, f"held: release names a different episode ({clash})"
 
     files = []
     for item in preview:
@@ -355,14 +414,98 @@ def execute_import(config: dict, api_key: str, action: ImportAction) -> bool:
         files.append(entry)
 
     if not files:
-        return False
+        return False, "preview has no episode/movie mapping"
 
     result = api_call(
         config["base"], api_key, "/command",
         method="POST",
         data={"name": "ManualImport", "importMode": config["import_mode"], "files": files},
     )
-    return bool(result and result.get("id"))
+    ok = bool(result and result.get("id"))
+    return ok, "" if ok else "ManualImport command rejected"
+
+
+def host_path(container_path: str) -> str | None:
+    """/downloads/... -> /mnt/downloads/... (None for anything else)."""
+    if not container_path.startswith(DOWNLOADS_PREFIX):
+        return None
+    return os.path.join(DOWNLOADS_HOST, container_path[len(DOWNLOADS_PREFIX):])
+
+
+def downloads_mount_healthy() -> bool:
+    """If the NFS mount is down every download folder looks missing. Refuse then."""
+    try:
+        return os.path.isdir(DOWNLOADS_HOST) and any(os.scandir(DOWNLOADS_HOST))
+    except OSError:
+        return False
+
+
+def job_dir(hp: str) -> str | None:
+    """The download job's own folder: usenet/<job> (SAB) or torrents/complete/<job> (qBit).
+    outputPath can be the job folder or a file inside it; both resolve to the same job dir."""
+    rel = os.path.relpath(hp, DOWNLOADS_HOST).split(os.sep)
+    depth = 3 if rel[0] == "torrents" and len(rel) > 1 and rel[1] in ("complete", "incomplete") else 2
+    if rel[0] == ".." or len(rel) < depth:
+        return None  # the client root itself, or outside the mount: never stale
+    return os.path.join(DOWNLOADS_HOST, *rel[:depth])
+
+
+def is_stale(action: ImportAction) -> bool:
+    """The queue item's download job folder is gone from disk: nothing left to import."""
+    hp = host_path(action.output_path)
+    jd = job_dir(hp) if hp else None
+    return bool(jd) and not os.path.exists(hp) and not os.path.exists(jd)
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE_FILE)
+
+
+def webhook_url() -> str | None:
+    env = os.environ.get("SUPARR_DISCORD_WEBHOOK")
+    if env is not None:
+        return env or None
+    try:
+        with open(os.path.join(COMPOSE_DIR, ".env")) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return None
+    for k in ("DISCORD_ALERTS_WEBHOOK_URL", "DISCORD_WEBHOOK_URL"):
+        for line in lines:
+            if line.startswith(k + "="):
+                v = line.split("=", 1)[1].strip().strip("'\"")
+                if v:
+                    return v
+    return None
+
+
+def alert(lines: list[str]) -> None:
+    if not lines:
+        return
+    msg = "\n".join(lines)
+    log.warning("ALERT: %s", msg.replace("\n", " | "))
+    url = webhook_url()
+    if DRY_RUN or not url:
+        return
+    body = json.dumps({"username": "Auto-import", "content": msg[:1900]}).encode()
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json",
+                                     "User-Agent": "suparr-auto-import"}), timeout=20)
+    except urllib.error.URLError as e:
+        log.warning("Discord post failed: %s", e)
 
 
 def execute_remove(config: dict, api_key: str, action: ImportAction,
@@ -386,6 +529,13 @@ def main():
 
     total_actions = 0
     total_success = 0
+    state = load_state()          # downloadId -> {n, title, arr, why, alerted}
+    seen: set[str] = set()
+    notes: list[str] = []
+    mount_ok = downloads_mount_healthy()
+    if not mount_ok:
+        notes.append(f"🛑 auto-import: {DOWNLOADS_HOST} is missing or empty (NFS down?). "
+                     f"Stale-entry cleanup skipped this sweep.")
 
     for arr_name, config in ARRS.items():
         api_key = get_api_key(arr_name)
@@ -406,19 +556,40 @@ def main():
 
             if action.action == "import":
                 log.info("%s%s: IMPORT %s (%s)", prefix, arr_name, action.title, action.reason)
+                seen.add(action.download_id)
                 if not DRY_RUN:
-                    ok = execute_import(config, api_key, action)
-                    if ok:
-                        total_success += 1
-                        log.info("  -> OK")
-                    else:
-                        # Leave it in the queue. A failed import is not proof the release is
-                        # bad: from March to Nov 2026 a broken preview query sent ~5,000 good
-                        # releases down a remove + blocklist path. queue-cleanup.sh or a human
-                        # handles anything genuinely broken.
-                        log.warning("  -> FAILED, left in queue for manual review")
+                    ok, why = execute_import(config, api_key, action)
                 else:
+                    ok, why = True, ""
+                if ok:
                     total_success += 1
+                    state.pop(action.download_id, None)
+                    if not DRY_RUN:
+                        log.info("  -> OK")
+                elif why == "preview_empty" and mount_ok and is_stale(action):
+                    # Download folder is gone (cleaned, or a duplicate's .N folder). Nothing
+                    # can ever import: drop the queue entry only. Never removeFromClient
+                    # (that deletes data) and never blocklist (the release wasn't bad).
+                    ok_rm = execute_remove(config, api_key, action)
+                    log.warning("  -> STALE (download folder gone: %s), removed from %s queue%s",
+                                action.output_path[:100], arr_name, "" if ok_rm else " FAILED")
+                    if ok_rm:
+                        total_success += 1
+                        state.pop(action.download_id, None)
+                        notes.append(f"🧹 {arr_name}: dropped stale queue entry {action.title} "
+                                     f"(download folder no longer exists; nothing deleted)")
+                else:
+                    # Leave it in the queue. A failed import is not proof the release is
+                    # bad: from March to Nov 2026 a broken preview query sent ~5,000 good
+                    # releases down a remove + blocklist path. queue-cleanup.sh or a human
+                    # handles anything genuinely broken.
+                    log.warning("  -> FAILED (%s), left in queue for manual review", why)
+                    st = state.setdefault(action.download_id, {"n": 0, "alerted": False})
+                    st.update(n=st["n"] + 1, title=action.title, arr=arr_name, why=why)
+                    if st["n"] >= ALERT_AFTER_FAILS and not st["alerted"]:
+                        st["alerted"] = True
+                        notes.append(f"⚠️ {arr_name}: {action.title} has failed to import "
+                                     f"{st['n']} sweeps in a row ({why}). Needs a look.")
 
             elif action.action == "remove":
                 log.info("%s%s: REMOVE %s (%s)", prefix, arr_name, action.title, action.reason)
@@ -443,6 +614,12 @@ def main():
                     total_success += 1
 
     log.info("Sweep complete: %d/%d actions succeeded", total_success, total_actions)
+    if not DRY_RUN:
+        # Forget downloads that left the queue (imported, removed by hand, etc.).
+        save_state({k: v for k, v in state.items() if k in seen})
+    if len(notes) > 15:
+        notes = notes[:15] + [f"...and {len(notes) - 15} more, see /var/log/suparr-auto-import.log"]
+    alert(notes)
 
 
 if __name__ == "__main__":
