@@ -8,7 +8,13 @@
 #
 # Completed downloads (NAS — /mnt/downloads/):
 #   - torrents/complete/*   → 14 days
-#   - usenet/complete/*     → 7 days (usenet has no seeding)
+#   - usenet/*              → usenet-cleanup.py: only jobs PROVEN imported (arr
+#                             import history or identical-size library copy),
+#                             7+ days old, plus par2/nfo-only junk. Unproven
+#                             jobs and _UNPACK_ leftovers are listed, never
+#                             deleted. (The old age-based rule pointed at
+#                             usenet/complete, which never existed: 5.4 TB piled
+#                             up until 2026-12-10.)
 #
 # Incomplete downloads (local disk — /opt/arr-stack/downloads/):
 #   - usenet-incomplete/*   → 48 hours. SABnzbd finishes or fails in hours.
@@ -22,16 +28,17 @@
 set -uo pipefail
 
 TORRENT_COMPLETE="/mnt/downloads/torrents/complete"
-USENET_COMPLETE="/mnt/downloads/usenet/complete"
 USENET_INCOMPLETE="/opt/arr-stack/downloads/usenet-incomplete"
 TORRENT_AGE_DAYS=14
-USENET_AGE_DAYS=7
 USENET_INCOMPLETE_AGE_HOURS=48
 QBIT_STALLED_AGE_DAYS=7
 QBIT_API="http://localhost:8080/api/v2"
 LOG="/var/log/suparr-download-cleanup.log"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+USENET_CLEANUP_MAX_TB="${USENET_CLEANUP_MAX_TB:-1}"   # nightly cap; refuses bigger runs
 
-log() { echo "[$(date "+%Y-%m-%d %H:%M:%S")] $1" | tee -a "$LOG"; }
+# cron already appends stdout to $LOG; tee -a here as well wrote every line twice
+log() { echo "[$(date "+%Y-%m-%d %H:%M:%S")] $1"; }
 
 cleanup_dir() {
     local DIR="$1" AGE="$2" LABEL="$3"
@@ -65,6 +72,14 @@ cleanup_dir() {
     else
         log "$LABEL: nothing to clean (no files older than ${AGE}d)"
     fi
+}
+
+cleanup_usenet_complete() {
+    local out rc
+    out=$(USENET_CLEANUP_MAX_TB="$USENET_CLEANUP_MAX_TB" python3 "$SCRIPT_DIR/usenet-cleanup.py" --apply --junk 2>&1); rc=$?
+    echo "$out" | grep -E "imported |junk |abandoned-unpack|keep-unproven|deleted|REFUSING|missing or empty|could not delete|Traceback|Error" \
+        | sed 's/^[0-9-]* [0-9:]* //' | while IFS= read -r l; do log "Usenet-complete: $l"; done
+    [ "$rc" -ne 0 ] && log "WARN: usenet-cleanup.py exited $rc"
 }
 
 cleanup_usenet_incomplete() {
@@ -196,7 +211,7 @@ else:
 
 log "=== Download cleanup started ==="
 cleanup_dir "$TORRENT_COMPLETE" "$TORRENT_AGE_DAYS" "Torrents-complete"
-cleanup_dir "$USENET_COMPLETE" "$USENET_AGE_DAYS" "Usenet-complete"
+cleanup_usenet_complete
 cleanup_usenet_incomplete
 cleanup_stalled_torrents
 cleanup_seeded_torrents
