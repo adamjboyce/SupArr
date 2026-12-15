@@ -124,6 +124,28 @@ print(json.dumps({"history": [{"nzo_id": s["nzo_id"], "storage": s.get("storage"
                   "queue": [{"nzo_id": s["nzo_id"], "filename": s.get("filename", "")} for s in q]}))
 '''
 
+# Forget SAB history records whose job folder this run deleted. Records only (del_files=0):
+# the folder is already gone. Without this, SAB keeps a "Completed" record pointing at a
+# missing folder; the arrs re-read SAB history, and any record they never imported (a
+# duplicate .N grab) shows up in Activity as importBlocked forever: it can't import (no file)
+# and removing it from the queue only ignores that one id, so the next duplicate takes its
+# place. 439 such records had piled up by 2026-12-15 (MAFS AU S05E11/E12 zombie).
+SAB_FORGET = r'''
+import json, re, sys, urllib.request
+ini = open("/config/sabnzbd.ini").read()
+key = re.search(r"^api_key *= *(\S+)", ini, re.M).group(1)
+port = re.search(r"^port *= *(\d+)", ini, re.M).group(1)
+ids = json.load(sys.stdin)
+done = 0
+for i in range(0, len(ids), 50):
+    u = (f"http://localhost:{port}/api?mode=history&name=delete&del_files=0&output=json"
+         f"&value={','.join(ids[i:i + 50])}&apikey={key}")
+    if json.load(urllib.request.urlopen(u, timeout=120)).get("status"):
+        done += len(ids[i:i + 50])
+print(done)
+'''
+sab_nzos: dict[str, list[str]] = collections.defaultdict(list)  # job folder -> SAB nzo_ids (original case)
+
 
 def job_of(container_path: str, root_container: str) -> str | None:
     """'/downloads/usenet/<job>/x/y.mkv' -> '<job>'"""
@@ -203,6 +225,7 @@ def client_state():
             j = job_of(s["storage"], root_c)
             if j:
                 ids_by_entry[j].add(s["nzo_id"].upper())
+                sab_nzos[j].append(s["nzo_id"])
         for s in sab["queue"]:
             active[s["filename"]] = "in SABnzbd queue"
         log(f"SABnzbd: {len(sab['history'])} history entries, {len(sab['queue'])} queued")
@@ -340,6 +363,7 @@ def main() -> int:
         log(f"REFUSING: {tb:.2f} TB exceeds CLEANUP_MAX_TB={MAX_DELETE_TB}")
         return 2
     freed, n = 0, 0
+    forget: list[str] = []
     for cat, total, age, name, why in targets:
         p = os.path.join(ROOT, name)
         if os.path.realpath(os.path.dirname(p)) != os.path.realpath(ROOT):
@@ -358,10 +382,18 @@ def main() -> int:
                 shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
             freed += total
             n += 1
+            forget += sab_nzos.get(name, [])
             log(f"deleted [{cat}] {name}")
         except (OSError, urllib.error.URLError) as ex:
             log(f"could not delete {name}: {ex}")
     log(f"deleted {n} entries, freed {freed / 1e12:.2f} TB")
+    if forget:
+        try:
+            k = docker("exec", "-i", "sabnzbd", "python3", "-", stdin=SAB_FORGET.replace(
+                "json.load(sys.stdin)", json.dumps(forget))).strip()
+            log(f"SABnzbd: forgot {k}/{len(forget)} history records of deleted jobs")
+        except RuntimeError as ex:
+            log(f"WARN: could not clear SABnzbd history for deleted jobs: {ex}")
     return 0
 
 
