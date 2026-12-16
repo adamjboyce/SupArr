@@ -1,0 +1,6 @@
+[Unit]
+Description=Docker Boot Recovery — recover from NFS-mount dependency boot race
+
+[Service]
+Type=oneshot
+ExecStart=/opt/suparr/scripts/docker-boot-recovery.sh

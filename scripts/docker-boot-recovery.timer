@@ -1,0 +1,8 @@
+[Unit]
+Description=Run docker-boot-recovery 2 minutes after boot
+
+[Timer]
+OnBootSec=120s
+
+[Install]
+WantedBy=timers.target
