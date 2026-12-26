@@ -53,10 +53,6 @@ plex_shows = []          # [{rating_key, title, tvdb_id, labels, section_id}]
 label_map = defaultdict(list)  # {label: [titles]}
 sync_lock = threading.Lock()
 
-# Rate-limited search queue
-SEARCH_DELAY = int(os.environ.get("SEARCH_DELAY_SECONDS", "30"))
-search_queue = []        # [(series_id, title)]
-search_queue_lock = threading.Lock()
 
 
 def log(msg):
@@ -180,54 +176,6 @@ def apply_label_to_show(show, new_label):
     show["labels"] = all_labels
 
 
-def trigger_sonarr_search(series_id):
-    """Tell Sonarr to search for all episodes of a series."""
-    log(f"  Triggering search for series {series_id}")
-    try:
-        payload = json.dumps({
-            "name": "SeriesSearch",
-            "seriesId": series_id,
-        }).encode()
-        req = urllib.request.Request(
-            f"{SONARR_URL}/api/v3/command?apikey={SONARR_API_KEY}",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            log(f"  Search triggered (status {resp.status})")
-    except Exception as e:
-        log(f"  Failed to trigger search: {e}")
-
-
-def queue_search(series_id, title=""):
-    """Add a search to the rate-limited queue instead of firing immediately."""
-    with search_queue_lock:
-        # Don't double-queue the same series
-        if any(sid == series_id for sid, _ in search_queue):
-            log(f"  Search already queued for {title} ({series_id})")
-            return
-        search_queue.append((series_id, title))
-        log(f"  Search queued for {title} ({series_id}) — position {len(search_queue)}")
-
-
-def search_worker():
-    """Background thread that drains the search queue with delays between each."""
-    while True:
-        series_id = None
-        title = ""
-        with search_queue_lock:
-            if search_queue:
-                series_id, title = search_queue.pop(0)
-
-        if series_id:
-            log(f"  [search-worker] Processing: {title} ({series_id}), {len(search_queue)} remaining")
-            trigger_sonarr_search(series_id)
-            time.sleep(SEARCH_DELAY)
-        else:
-            time.sleep(5)  # Idle poll
-
-
 def make_label(file_count, total_count):
     """Generate the label string for a given count."""
     if total_count == 0:
@@ -276,7 +224,7 @@ def generate_kometa_yaml():
             f"    overlay:",
             f"      name: text({display})",
             f"      font: fonts/Inter-Medium.ttf",
-            f"      font_size: 45",
+            f"      font_size: 63",
             f"      font_color: \"{color}\"",
             f"      back_color: \"#000000CC\"",
             f"      back_padding: 10",
@@ -284,7 +232,7 @@ def generate_kometa_yaml():
             f"      horizontal_align: right",
             f"      vertical_align: bottom",
             f"      horizontal_offset: 15",
-            f"      vertical_offset: 150",
+            f"      vertical_offset: 15",
             f"    plex_search:",
             f"      all:",
             f"        label: \"{label}\"",
@@ -375,10 +323,8 @@ def handle_sonarr_event(payload):
 
     log(f"  Event: {event_type} for '{title}' (tvdb:{tvdb_id})")
 
-    # On new series add, queue a search since Seerr has preventSearch=true
-    # Rate-limited: one search every SEARCH_DELAY seconds to prevent box meltdown
-    if event_type == "SeriesAdd" and series_id:
-        queue_search(series_id, title)
+    # No search here: Seerr adds with search-on-add (preventSearch=false since
+    # 2026-12-25, see .mal/decisions.md), so Sonarr searches new series itself.
 
     with sync_lock:
         # Refresh this series from Sonarr
@@ -488,11 +434,6 @@ def main():
     log(f"  Sonarr: {SONARR_URL}")
     log(f"  Plex: {PLEX_URL}")
     log(f"  Listening on port {LISTEN_PORT}")
-
-    # Start the rate-limited search worker
-    search_thread = threading.Thread(target=search_worker, daemon=True)
-    search_thread.start()
-    log(f"  Search worker started (delay: {SEARCH_DELAY}s between searches)")
 
     # Full sync on startup
     full_sync()

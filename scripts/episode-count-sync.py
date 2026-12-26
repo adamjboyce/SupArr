@@ -217,7 +217,7 @@ def generate_kometa_yaml(label_map):
             f"      all:",
             f"        label: \"{label}\"",
             f"    name: \"text({display})\"",
-            f"    font_size: 45",
+            f"    font_size: 63",
             f"    font_color: \"{color}\"",
             f"    back_color: \"#000000CC\"",
             f"    back_width: 180",
