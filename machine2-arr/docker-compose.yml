@@ -95,8 +95,8 @@ services:
     volumes:
       - ${APPDATA}/qbittorrent/config:/config
       - ${DOWNLOADS_ROOT}/torrents:/downloads/torrents
-      - ${APPDATA}/downloads/torrent-incomplete:/downloads/torrents/incomplete
-      - ${APPDATA}/downloads/torrent-incomplete:/incomplete
+      - ${INCOMPLETE_ROOT:-${APPDATA}/downloads}/torrent-incomplete:/downloads/torrents/incomplete
+      - ${INCOMPLETE_ROOT:-${APPDATA}/downloads}/torrent-incomplete:/incomplete
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8080 && ping -c 3 -W 3 1.1.1.1 || exit 1"]
       interval: 30s
@@ -121,7 +121,7 @@ services:
     volumes:
       - ${APPDATA}/sabnzbd/config:/config
       - ${DOWNLOADS_ROOT}/usenet:/downloads/usenet
-      - ${APPDATA}/downloads/usenet-incomplete:/incomplete
+      - ${INCOMPLETE_ROOT:-${APPDATA}/downloads}/usenet-incomplete:/incomplete
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8085 && ping -c 3 -W 3 1.1.1.1 || exit 1"]
       interval: 30s

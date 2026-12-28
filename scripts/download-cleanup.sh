@@ -24,7 +24,12 @@
 # =============================================================================
 set -uo pipefail
 
-USENET_INCOMPLETE="/opt/arr-stack/downloads/usenet-incomplete"
+# Incomplete dirs live on INCOMPLETE_ROOT (fast local disk, kept off the
+# arr-postgres disk); falls back to ${APPDATA}/downloads like the compose file.
+COMPOSE_DIR="${COMPOSE_DIR:-/opt/suparr/machine2-arr}"
+_envval() { grep "^$1=" "${COMPOSE_DIR}/.env" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d "'\""; }
+_appdata="$(_envval APPDATA)"; _incroot="$(_envval INCOMPLETE_ROOT)"
+USENET_INCOMPLETE="${_incroot:-${_appdata:-/opt/arr-stack}/downloads}/usenet-incomplete"
 USENET_INCOMPLETE_AGE_HOURS=48
 QBIT_STALLED_AGE_DAYS=7
 QBIT_API="http://localhost:8080/api/v2"
