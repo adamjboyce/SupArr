@@ -14,6 +14,7 @@ services:
   tailscale:
     image: tailscale/tailscale:latest
     container_name: tailscale-spyglass
+    profiles: ["svc-tailscale"]   # optional, off by default (needs TAILSCALE_AUTH_KEY)
     hostname: spyglass
     restart: unless-stopped
     cap_add: [NET_ADMIN, NET_RAW]

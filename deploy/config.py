@@ -689,7 +689,6 @@ COMPONENT_REGISTRY = {
     # ── ALWAYS ON (no profile, no toggle) ────────────────────────────────────
     # These are infrastructure that every deployment needs.
     "gluetun":          {"tier": "infra",     "label": "Gluetun VPN",              "machine": "arr", "always": True},
-    "tailscale":        {"tier": "infra",     "label": "Tailscale",                "machine": "both", "always": True},
     "autoheal":         {"tier": "infra",     "label": "Autoheal",                 "machine": "arr", "always": True},
     "watchtower":       {"tier": "infra",     "label": "Watchtower",               "machine": "both", "always": True},
     "homepage":         {"tier": "infra",     "label": "Homepage Dashboard",       "machine": "both", "always": True},
@@ -746,6 +745,8 @@ COMPONENT_REGISTRY = {
                          "desc": "Manual video transcoding with full control. Web UI. Works on any video file."},
 
     # ── OPTIONAL ADD-ONS ─────────────────────────────────────────────────────
+    "tailscale":        {"tier": "optional",   "label": "Tailscale",          "machine": "both", "profile": "svc-tailscale", "default": False,
+                         "desc": "Remote access without opening ports. Needs an auth key; entering one enables it."},
     "autobrr":          {"tier": "optional",   "label": "Autobrr",            "machine": "arr", "profile": "svc-autobrr",  "default": False,
                          "desc": "IRC/torrent auto-grab automation for power users."},
     "weekly-digest":    {"tier": "optional",   "label": "Weekly Digest",      "machine": "arr", "profile": "svc-digest",   "default": True,
@@ -783,6 +784,10 @@ def get_selected_profiles(config):
     if not selected:
         selected = {k: v.get("default", False) for k, v in COMPONENT_REGISTRY.items()
                     if not v.get("always")}
+
+    # Entering a Tailscale auth key opts into Tailscale (off by default)
+    if config.get("tailscale_auth_key"):
+        selected["tailscale"] = True
 
     # Apply dependency: whisparr enables stash on plex
     if selected.get("whisparr"):

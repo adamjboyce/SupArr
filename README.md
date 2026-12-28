@@ -296,13 +296,13 @@ Useful re-run scenarios:
   │ Tautulli (analytics)     │            │ Radarr, Sonarr, Lidarr      │
   │ Uptime Kuma (monitoring) │            │ Bookshelf, Bazarr, Whisparr │
   │ Homepage (:3100)         │            │ Recyclarr, Autobrr, FileBot │
-  │ Tailscale (remote)       │            │ Unpackerr, Notifiarr        │
+  │ Tailscale (opt., remote) │            │ Unpackerr, Notifiarr        │
   │ Backup (weekly)          │            │ Download Monitor (health)    │
   └────────┬────────────────┘            │ Backup, Maintenance, Digest  │
            │                              │ Immich (server+ML+Redis+PG) ◄┘
            │                              │ Syncthing (phone → NAS)     ◄┘
            └──────────────┬──────────────┤ Homepage (:3101), Dozzle     │
-                          │              │ Tailscale (remote)           │
+                          │              │ Tailscale (optional, remote) │
                  ┌────────┴──────────────┴──────────┬───────────────────┘
                  │        NAS (NFS 10GbE)           │
                  │  /media   /downloads             │

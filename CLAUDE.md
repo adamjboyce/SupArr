@@ -26,13 +26,13 @@ Web GUI at `deploy/`. 10-step wizard: Mode → Targets → Storage → Plex → 
 
 31 components across 6 tiers. Docker Compose profiles control which services start. `COMPOSE_PROFILES` written to `.env` by the wizard.
 
-- **Always-on:** gluetun, tailscale, autoheal, watchtower, homepage, dozzle, backup, maintenance, download-monitor, unpackerr
+- **Always-on:** gluetun, autoheal, watchtower, homepage, dozzle, backup, maintenance, download-monitor, unpackerr
 - **Deselectable infra (warn):** prowlarr, flaresolverr, bazarr, recyclarr, notifiarr
 - **Download clients:** qbittorrent, sabnzbd
 - **Content managers:** radarr, sonarr, lidarr, bookshelf, whisparr
 - **Disc ripping:** makemkv, handbrake (Spyglass)
 - **Plex add-ons:** stash, stash-tagger (auto-enabled with whisparr)
-- **Optional:** autobrr, weekly-digest, immich, syncthing, audiobookshelf
+- **Optional:** tailscale (off by default; entering an auth key enables it), autobrr, weekly-digest, immich, syncthing, audiobookshelf
 
 ### Hardware Detection
 

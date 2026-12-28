@@ -56,7 +56,7 @@ sleep 3
 
 # Tier 1: Core infrastructure — VPN, remote access, health management, logging
 log "── Tier 1: Infrastructure ──"
-start_containers gluetun tailscale-privateer autoheal dozzle
+start_containers gluetun autoheal dozzle
 wait_healthy gluetun 90
 sleep 5
 
