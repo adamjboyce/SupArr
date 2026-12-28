@@ -114,7 +114,8 @@ services:
       - PUID=${PUID}
       - PGID=${PGID}
       - TZ=${TZ}
-      - KOMETA_RUN=true
+      # No KOMETA_RUN: it means "run once and exit", and with restart: unless-stopped
+      # that loops a full Plex pass every ~14 min. Kometa stays up and runs daily at KOMETA_TIME.
       - KOMETA_TIME=04:00
     volumes:
       - ${APPDATA}/kometa/config:/config
