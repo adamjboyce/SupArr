@@ -14,6 +14,9 @@
 #
 # The --quiet flag suppresses Discord alerts for routine "all healthy" checks.
 # Only the 5:15am post-Watchtower run sends recovery alerts.
+#
+# Maintenance: `suparr-maintenance.sh on [minutes] [reason]` makes this script
+# report but not recover until the flag expires (default 2 h) or `... off`.
 # =============================================================================
 set -euo pipefail
 
@@ -50,6 +53,23 @@ notify_discord() {
 }
 
 cd "$COMPOSE_DIR"
+
+# Maintenance switch (scripts/suparr-maintenance.sh). While the flag is valid,
+# report what's down but recover nothing. An expired or garbled flag is cleared
+# and alerted, so a forgotten flag can't disable recovery for good.
+MAINT_FLAG="${SUPARR_MAINTENANCE_FLAG:-/var/lib/suparr/maintenance}"
+if [ -f "$MAINT_FLAG" ]; then
+    maint_exp=$(head -1 "$MAINT_FLAG" 2>/dev/null || true)
+    maint_reason=$(sed -n 2p "$MAINT_FLAG" 2>/dev/null || true)
+    if [[ "$maint_exp" =~ ^[0-9]+$ ]] && [ "$maint_exp" -gt "$(date +%s)" ]; then
+        down=$(docker compose ps -a --format '{{.Name}} {{.State}}' 2>/dev/null | awk '$2=="exited"||$2=="dead"{print $1}' | tr '\n' ' ')
+        log "Maintenance mode until $(date -d @"$maint_exp" '+%F %T') (${maint_reason:-no reason}): skipping recovery. Down: ${down:-none}"
+        exit 0
+    fi
+    rm -f "$MAINT_FLAG"
+    warn "Maintenance flag expired or invalid (${maint_reason:-no reason}); cleared, resuming normal recovery"
+    notify_discord "**Container Watchdog** — maintenance flag expired (${maint_reason:-no reason}) and was cleared; normal recovery resumed. If maintenance is still running, re-enable it with suparr-maintenance.sh on."
+fi
 
 # Get all compose service containers and their states
 exited_containers=()
