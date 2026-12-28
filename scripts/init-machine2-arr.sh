@@ -503,6 +503,21 @@ systemctl daemon-reload
 systemctl enable --now docker-boot-recovery.timer
 log "Docker boot recovery timer enabled"
 
+# SABnzbd mass-failure watchdog: tails the sabnzbd log, snapshots + Discord
+# alert on "unavailable on all servers" bursts. Host systemd unit (needs docker
+# CLI). Was host-only from 2026-08-12 until it was committed 2026-12-28.
+if is_selected svc-sabnzbd; then
+    info "Installing SABnzbd failure watchdog..."
+    cp "$SCRIPT_DIR/sab-failure-watchdog.py" /opt/suparr/scripts/sab-failure-watchdog.py
+    chmod +x /opt/suparr/scripts/sab-failure-watchdog.py
+    install -d -o "$REAL_USER" -g "$REAL_USER" /opt/suparr/logs/sab-watchdog
+    sed "s/^User=.*/User=$REAL_USER/" \
+        "$SCRIPT_DIR/sab-failure-watchdog.service" > /etc/systemd/system/sab-failure-watchdog.service
+    systemctl daemon-reload
+    systemctl enable --now sab-failure-watchdog.service
+    log "SABnzbd failure watchdog enabled"
+fi
+
 # --- NFS Mount Verification ---
 if [ -n "$NAS_IP" ]; then
     if ! mountpoint -q "$MEDIA_ROOT" 2>/dev/null; then

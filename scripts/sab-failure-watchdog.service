@@ -1,0 +1,16 @@
+[Unit]
+Description=SABnzbd mass-failure watchdog — catches connection/article failures live
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=jolly
+ExecStart=/usr/bin/python3 /opt/suparr/scripts/sab-failure-watchdog.py
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/suparr/logs/sab-watchdog/watchdog.log
+StandardError=append:/opt/suparr/logs/sab-watchdog/watchdog.log
+
+[Install]
+WantedBy=multi-user.target

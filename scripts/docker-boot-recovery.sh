@@ -84,7 +84,7 @@ fi
 # dependency failures, so they stay dead for the rest of the boot. Found
 # 2026-12-16: Spyglass filemonitor.service (Stash scan trigger) sat dead from
 # the 12-12 reboot, so 4 days of imports never reached Stash. Privateer has
-# audio-health-worker, sab-connection-monitor and sab-failure-watchdog in the
+# audio-health-worker and sab-failure-watchdog in the
 # same position. Start whatever is enabled but not active.
 restarted=()
 while read -r u; do
