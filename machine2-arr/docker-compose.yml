@@ -810,6 +810,7 @@ services:
       dockerfile: dockerfiles/Dockerfile.episode-count
     image: suparr/episode-count:latest
     container_name: episode-count
+    init: true   # python is PID 1: without an init, healthcheck children are never reaped (428 zombies by 2026-12-28)
     restart: unless-stopped
     entrypoint: ["python3", "/scripts/episode-count-webhook.py"]
     environment:
@@ -844,6 +845,7 @@ services:
       dockerfile: dockerfiles/Dockerfile.episode-count
     image: suparr/episode-count:latest
     container_name: genre-router
+    init: true   # python is PID 1: without an init, healthcheck children are never reaped (428 zombies by 2026-12-28)
     restart: unless-stopped
     entrypoint: ["python3", "/scripts/genre-router.py"]
     depends_on:

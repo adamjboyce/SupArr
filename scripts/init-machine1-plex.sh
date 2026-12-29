@@ -351,6 +351,24 @@ EODROP
     log "NFS monitor service enabled"
 fi
 
+# --- Docker Boot Recovery ---
+# RequiresMountsFor + autofs can race with DHCP at boot (network-online.target
+# can be satisfied before a lease is actually acquired) — the NFS mount fails
+# instantly ("Network is unreachable"), which is not what x-systemd.mount-timeout
+# protects against, and docker.service's start job then fails as a dependency
+# failure with no automatic retry for the rest of that boot. Confirmed on
+# Spyglass 2026-07-22: Docker sat down 4+ hours until manually restarted.
+# This timer checks 2 minutes after boot and recovers docker.service if it
+# never came up.
+info "Installing Docker boot recovery timer..."
+cp "$SCRIPT_DIR/docker-boot-recovery.sh" /opt/suparr/scripts/docker-boot-recovery.sh
+chmod +x /opt/suparr/scripts/docker-boot-recovery.sh
+cp "$SCRIPT_DIR/docker-boot-recovery.service" /etc/systemd/system/docker-boot-recovery.service
+cp "$SCRIPT_DIR/docker-boot-recovery.timer" /etc/systemd/system/docker-boot-recovery.timer
+systemctl daemon-reload
+systemctl enable --now docker-boot-recovery.timer
+log "Docker boot recovery timer enabled"
+
 # ===========================================================================
 header "Phase 5: Pre-Seed Configurations"
 # ===========================================================================
