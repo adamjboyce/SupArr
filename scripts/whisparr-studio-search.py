@@ -3,9 +3,11 @@
 
 A single "search all missing" (14,779 scenes on 2026-12-29) floods Whisparr's
 command queue, the indexers and the download clients at once. This walks the
-studios alphabetically and starts one MoviesSearch per studio, for that
-studio's monitored scenes without a file, only after the previous search has
-finished. Before each studio it also waits while:
+studios that are monitored in Whisparr (the ones Walsh wants every scene from;
+WSS_ALL_STUDIOS=1 includes the rest) alphabetically and starts one MoviesSearch
+per studio, for that studio's monitored scenes without a file, only after the
+previous search has finished. (The first run on 2026-12-29 searched every
+studio; 31 of its first 34 were not monitored. Stopped after 262 scenes.) Before each studio it also waits while:
 
   - the scenes searched in the last 24 h would pass DAILY_BUDGET
     (NZBgeek also serves Sonarr and Radarr; a throttled key hurts them too)
@@ -46,6 +48,7 @@ CHUNK = int(os.environ.get("WSS_CHUNK", "250"))
 GUARD_INDEXER = os.environ.get("WSS_GUARD_INDEXER", "NZBgeek")
 POLL_S = float(os.environ.get("WSS_POLL", "30"))
 COMPOSE_DIR = os.environ.get("COMPOSE_DIR", "/opt/suparr/machine2-arr")
+ALL_STUDIOS = os.environ.get("WSS_ALL_STUDIOS", "") == "1"
 
 
 def api_key(name: str) -> str | None:
@@ -118,10 +121,14 @@ def save_state(st):
 
 
 def missing_by_studio(wk):
+    wanted = None if ALL_STUDIOS else {s["title"] for s in call(WHISPARR, wk, "GET", "/studio") or [] if s.get("monitored")}
     by = defaultdict(list)
     for m in call(WHISPARR, wk, "GET", "/movie") or []:
+        studio = m.get("studioTitle") or "(no studio)"
+        if wanted is not None and studio not in wanted:
+            continue
         if m.get("monitored") and not m.get("hasFile") and m.get("isAvailable", True):
-            by[m.get("studioTitle") or "(no studio)"].append(m["id"])
+            by[studio].append(m["id"])
     return dict(sorted(by.items(), key=lambda kv: kv[0].casefold()))
 
 
@@ -178,7 +185,7 @@ def main():
     total = sum(len(v) for s, v in studios.items() if s not in st["done"])
     if not st.get("started"):
         st["started"] = datetime.now(timezone.utc).isoformat()
-        notify(f"🔎 Whisparr missing-scene search started: {total} scenes across "
+        notify(f"🔎 Whisparr missing-scene search started ({'all' if ALL_STUDIOS else 'monitored'} studios): {total} scenes across "
                f"{len(studios) - len(st['done'])} studios, one studio at a time, "
                f"at most {DAILY_BUDGET} scenes a day.")
         save_state(st)
