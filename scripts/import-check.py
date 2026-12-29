@@ -23,11 +23,18 @@ audit found 115 library files filed on the wrong episode: streaming services num
 seasons differently from TVDB, and Sonarr imports by the SxxEyy in the name). When the
 release's episode title clearly names a different episode of the series, the import is
 failed the same way as a truncated one (file removed, release blocklisted, re-search).
-Fail is the default (IMPORT_CHECK_WRONG_EPISODE=fail) because without the blocklist
-Sonarr re-grabs the same misnumbered release every time the slot is searched (seen
-2026-12-10 minutes after the re-link). The known cost: a release that is itself
-mislabelled (Outlander BoMB S02E07 carries E06's title) gets failed and re-downloaded
-from another release. =alert only posts to Discord; =off disables. Manual imports are never
+Default (IMPORT_CHECK_WRONG_EPISODE=refile, since 2026-12-29): when the episode the release
+names has no file, the file is moved onto it (Sonarr ManualImport of the library path, then a
+rename so Plex matches the new episode) and the episode it was filed on is searched again. The
+release is not blocklisted: its content is good, only its numbering differs. If Sonarr re-grabs
+it for the old slot, the named episode now has a file, so that import takes the fail path. When
+the named episode already has a file, the import is a duplicate and is failed as before. Before
+refile, every wrong-episode import was failed, which threw away good copies and looped: No
+Reservations S03 cycled 17 times, and Windy City Rehab S01E11 could never be filled (2026-12-29).
+=fail keeps the old behaviour: without the blocklist Sonarr re-grabs the same misnumbered
+release every time the slot is searched (seen 2026-12-10 minutes after the re-link). The known
+cost: a release that is itself mislabelled (Outlander BoMB S02E07 carries E06's title) is moved
+to or failed for the wrong episode. =alert only posts to Discord; =off disables. Manual imports are never
 judged (whoever imported by hand chose the episode; their source names are often the old
 library filename). "Clearly": the
 release text matches that episode's title at >= 0.75 (both ways: most of the title is in
@@ -96,7 +103,8 @@ ARRS = {
 VIDEO_EXT = {"mkv", "webm", "mp4", "m4v", "mov"}
 TITLE_MATCH = 0.75     # release text vs the episode it names
 TITLE_MARGIN = 0.25    # lead over every other title, the target's included
-WRONG_EPISODE = os.environ.get("IMPORT_CHECK_WRONG_EPISODE", "fail")   # fail | alert | off
+WRONG_EPISODE = os.environ.get("IMPORT_CHECK_WRONG_EPISODE", "refile")   # refile | fail | alert | off
+COMMAND_WAIT_S = float(os.environ.get("IMPORT_CHECK_COMMAND_WAIT", "90"))
 
 
 # ---------------------------------------------------------------- truncation scan
@@ -274,6 +282,20 @@ class Arr:
         f = mv.get("movieFile") if mv else None
         return {"id": f["id"], "path": f["path"], "kind": "moviefile"} if f else None
 
+    def episode_with_file(self, eid: int) -> dict | None:
+        return self.call("GET", f"/episode/{eid}?includeEpisodeFile=true")
+
+    def run_command(self, body: dict) -> dict | None:
+        """POST a Sonarr command and wait for it to finish. The final command record, or None on timeout."""
+        cmd = self.call("POST", "/command", body) or {}
+        deadline = time.time() + COMMAND_WAIT_S
+        while cmd.get("id") is not None and time.time() < deadline:
+            if cmd.get("status") in ("completed", "failed", "aborted"):
+                return cmd
+            time.sleep(min(2.0, COMMAND_WAIT_S / 10))
+            cmd = self.call("GET", f"/command/{cmd['id']}") or {}
+        return cmd if cmd.get("status") in ("completed", "failed", "aborted") else None
+
     def grab_for(self, rec: dict, item: str) -> dict | None:
         did = rec.get("downloadId")
         if not did:
@@ -450,6 +472,36 @@ def run() -> int:
             notes.append(f"🔁 {name}: {verb} {title}: {reason}. "
                          f"File removed, release blocklisted, searching again. `{cur['path']}`")
             return True
+
+        def refile(rec, cur, title, other) -> bool:
+            """Move a misnumbered import onto the episode its release names (that episode has no file).
+            False when held back by the cap or not completed (retry next run)."""
+            nonlocal actions, capped
+            if actions >= MAX_ACTIONS:
+                capped = True
+                return False
+            actions += 1
+            src = arr.call("GET", f"/episode/{rec['episodeId']}") or {}
+            frm = f"S{src.get('seasonNumber', 0):02d}E{src.get('episodeNumber', 0):02d}"
+            to = f"S{other['seasonNumber']:02d}E{other['episodeNumber']:02d} \"{other['title']}\""
+            if DRY_RUN:
+                notes.append(f"🔀 {name}: WOULD re-file {title} from {frm} to {to}. `{cur['path']}`")
+                return True
+            ef = arr.call("GET", f"/episodefile/{cur['id']}") or {}
+            done_cmd = arr.run_command({"name": "ManualImport", "importMode": "move", "files": [{
+                "path": cur["path"], "seriesId": other["seriesId"], "episodeIds": [other["id"]],
+                "quality": ef.get("quality"), "languages": ef.get("languages") or [{"id": 1, "name": "English"}],
+                "releaseGroup": ef.get("releaseGroup") or ""}]})
+            moved = (arr.episode_with_file(other["id"]) or {}).get("episodeFile")
+            if not done_cmd or done_cmd.get("status") != "completed" or not moved:
+                notes.append(f"⚠️ {name}: could not re-file {title} from {frm} to {to} "
+                             f"({(done_cmd or {}).get('status', 'timed out')}). Left in place. `{cur['path']}`")
+                return True
+            arr.run_command({"name": "RenameFiles", "seriesId": other["seriesId"], "files": [moved["id"]]})
+            arr.call("POST", "/command", {"name": "EpisodeSearch", "episodeIds": [rec["episodeId"]]})
+            notes.append(f"🔀 {name}: Re-filed {title} from {frm} to {to}: the release numbers it differently. "
+                         f"{frm} is being searched again. `{moved.get('path', cur['path'])}`")
+            return True
         for rec in reversed(recs):  # oldest first
             if rec["id"] in done:
                 continue
@@ -474,13 +526,16 @@ def run() -> int:
                     mark = False  # still changing; look again next run
                     continue
                 title = rec.get("sourceTitle", "?")
-                if cfg["item"] == "episode" and WRONG_EPISODE in ("alert", "fail") and rec.get("downloadId") \
+                if cfg["item"] == "episode" and WRONG_EPISODE in ("alert", "fail", "refile") and rec.get("downloadId") \
                         and arr.grab_for(rec, cfg["item"]):
                     other = arr.wrong_episode(rec, series_eps)
                     if other:
                         reason = (f"filed on the wrong episode (release names S{other['seasonNumber']:02d}"
                                   f"E{other['episodeNumber']:02d} \"{other['title']}\")")
-                        if WRONG_EPISODE == "fail":
+                        if WRONG_EPISODE == "refile" and not (arr.episode_with_file(other["id"]) or {}).get("episodeFile"):
+                            mark = refile(rec, cur, title, other)
+                            continue
+                        if WRONG_EPISODE in ("fail", "refile"):
                             mark = fail(rec, cur, title, reason)
                             continue
                         notes.append(f"🔀 {name}: {title} may be {reason}. Kept; check it and move it if "

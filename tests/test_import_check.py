@@ -45,6 +45,8 @@ class FakeArr:
         self.history = []           # records, newest first
         self.calls = []             # (method, path) for mutations
         self.episodes = {}          # id -> {"id", "seriesId", "seasonNumber", "episodeNumber", "title"}
+        self.commands = {}          # id -> command record
+        self.command_status = "completed"   # what ManualImport commands end as
 
     def add(self, iid, cpath, *, imported=None, grab=True, hid=None, release=None):
         hid = hid or iid * 10
@@ -92,6 +94,12 @@ def make_handler(arrs):
             if p[0] == "episode" and len(p) == 1:
                 sid = int(q["seriesId"][0])
                 return self._send([e for e in arr.episodes.values() if e["seriesId"] == sid])
+            if p[0] == "command":
+                return self._send(arr.commands[int(p[1])])
+            if p[0] == "episodefile":
+                fid = int(p[1])
+                f = next((v for v in arr.items.values() if v and v["id"] == fid), None)
+                return self._send(dict(f, quality={"quality": {"id": 3, "name": "WEBDL-1080p"}}) if f else None)
             iid = int(p[1])
             f = arr.items.get(iid)
             if p[0] == "episode":
@@ -105,6 +113,20 @@ def make_handler(arrs):
 
         def do_POST(self):
             arr, p, _ = self._route()
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n)) if n else None
+            if p[0] == "command":
+                arr.calls.append(("POST", f"command/{body['name']}"))
+                cid = len(arr.commands) + 1
+                status = "completed"
+                if body["name"] == "ManualImport":
+                    status = arr.command_status
+                    if status == "completed":
+                        for fe in body["files"]:
+                            src = next(k for k, v in arr.items.items() if v and v["path"] == fe["path"])
+                            arr.items[fe["episodeIds"][0]] = dict(arr.items.pop(src), id=5000 + cid)
+                arr.commands[cid] = {"id": cid, "name": body["name"], "status": status, "body": body}
+                return self._send(arr.commands[cid])
             arr.calls.append(("POST", "/".join(p)))
             self._send(None)
     return H
@@ -221,10 +243,52 @@ class ImportCheckTest(unittest.TestCase):
         self.assertIn('may be filed on the wrong episode (release names S03E01 "The Man from Jupiter")', out)
         self.assertNotIn("Crossing Over", out)                       # correct file, and a manual import: silent
         os.remove(self.env["IMPORT_CHECK_STATE"])
-        out = self.run_check()                                       # default: fail
+        out = self.run_check(IMPORT_CHECK_WRONG_EPISODE="fail")
         self.assertEqual(s.calls, [("DELETE", "episodefile/1002"), ("POST", "history/failed/21")], out)
         self.assertIn('Failed Archer.S03E04.The.Man.from.Jupiter', out)
         self.assertNotIn("no grab record", out)                      # manual imports are never judged
+
+    def _misnumbered(self, named_has_file):
+        """S03E04 imported from a release whose title is S03E01's. S03E01 has a file or not."""
+        s = self.arrs["sonarr"]
+        for i, (sn, en, t) in enumerate([(3, 1, "The Man from Jupiter"), (3, 4, "Drift Problem")], start=1):
+            s.episodes[i] = {"id": i, "seriesId": 30, "seasonNumber": sn, "episodeNumber": en, "title": t}
+        mkv(self.f("a2.mkv"), 1000, 1000)
+        s.add(2, "/tv/a2.mkv", release="Archer.S03E04.The.Man.from.Jupiter.1080p.NF.WEB-DL.DDP5.1.H.264-RiPER")
+        s.items[1] = {"id": 1001, "path": "/tv/a1.mkv"} if named_has_file else None
+        if named_has_file:
+            mkv(self.f("a1.mkv"), 1000, 1000)
+        return s
+
+    def test_refile_moves_misnumbered_import_to_named_episode(self):
+        s = self._misnumbered(named_has_file=False)
+        out = self.run_check()                                       # default: refile
+        self.assertEqual(s.calls, [("POST", "command/ManualImport"), ("POST", "command/RenameFiles"),
+                                   ("POST", "command/EpisodeSearch")], out)
+        mi = s.commands[1]["body"]["files"][0]
+        self.assertEqual((mi["path"], mi["episodeIds"], mi["seriesId"]), ("/tv/a2.mkv", [1], 30))
+        self.assertEqual(s.commands[2]["body"]["files"], [s.items[1]["id"]])     # renames the moved file
+        self.assertEqual(s.commands[3]["body"]["episodeIds"], [2])                # re-searches the old slot
+        self.assertNotIn(2, s.items)                                              # file left S03E04
+        self.assertIn('Re-filed Archer.S03E04.The.Man.from.Jupiter', out)
+        self.assertIn('from S03E04 to S03E01 "The Man from Jupiter"', out)
+
+    def test_refile_fails_duplicate_when_named_episode_has_file(self):
+        s = self._misnumbered(named_has_file=True)
+        out = self.run_check()
+        self.assertEqual(s.calls, [("DELETE", "episodefile/1002"), ("POST", "history/failed/21")], out)
+        self.assertNotIn("Re-filed", out)
+
+    def test_refile_dry_run_and_failed_command(self):
+        s = self._misnumbered(named_has_file=False)
+        out = self.run_check("--dry-run")
+        self.assertEqual(s.calls, [], out)
+        self.assertIn("WOULD re-file", out)
+        s.command_status = "failed"
+        out = self.run_check(IMPORT_CHECK_COMMAND_WAIT="2")
+        self.assertEqual(s.calls, [("POST", "command/ManualImport")], out)        # no delete, no blocklist, no search
+        self.assertIn("could not re-file", out)
+        self.assertIn(2, s.items)                                                 # left in place
 
     def test_old_events_outside_lookback_ignored(self):
         s = self.arrs["sonarr"]
