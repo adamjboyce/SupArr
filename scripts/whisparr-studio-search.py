@@ -14,6 +14,10 @@ studio; 31 of its first 34 were not monitored. Stopped after 262 scenes.) Before
   - Prowlarr has the indexer named GUARD_INDEXER backed off (disabledTill)
   - Whisparr's download queue holds more than MAX_QUEUE items
 
+Phase 2, after the last studio: the same, one monitored performer at a time,
+for their monitored missing scenes outside the monitored studios. A scene with
+several monitored performers is searched once, under the first alphabetically.
+
 Studios over CHUNK scenes are searched in chunks of CHUNK, still one at a
 time. Progress lives in STATE_FILE, so a restart resumes where it stopped.
 One Discord message at start, one per pause reason change, one at the end.
@@ -167,31 +171,30 @@ def wait_command(wk, cid):
         time.sleep(POLL_S)
 
 
-def main():
-    wk, pk = api_key("whisparr"), api_key("prowlarr")
-    if not wk:
-        log.error("no Whisparr API key")
-        return 1
-    st = load_state()
-    studios = missing_by_studio(wk)
-    if "--plan" in sys.argv or "--status" in sys.argv:
-        todo = {s: ids for s, ids in studios.items() if s not in st["done"]}
-        print(f"studios: {len(studios)} total, {len(st['done'])} done, {len(todo)} to go; "
-              f"scenes to go: {sum(len(v) for v in todo.values())}; searched last 24h: {searched_last_24h(st)}")
-        if "--plan" in sys.argv:
-            for s, ids in list(todo.items())[:40]:
-                print(f"  {len(ids):5d}  {s}")
-        return 0
-    total = sum(len(v) for s, v in studios.items() if s not in st["done"])
-    if not st.get("started"):
-        st["started"] = datetime.now(timezone.utc).isoformat()
-        notify(f"🔎 Whisparr missing-scene search started ({'all' if ALL_STUDIOS else 'monitored'} studios): {total} scenes across "
-               f"{sum(s not in st['done'] for s in studios)} studios, one studio at a time, "
-               f"at most {DAILY_BUDGET} scenes a day.")
-        save_state(st)
+def missing_by_performer(wk):
+    """Phase 2: monitored, missing scenes featuring a monitored performer, outside the monitored
+    studios (phase 1 covers those). Each scene goes to its first monitored performer alphabetically,
+    so it is searched once and the assignment is the same after a restart."""
+    perfs = {p["foreignId"]: (p.get("name") or p.get("fullName") or p["foreignId"])
+             for p in call(WHISPARR, wk, "GET", "/performer") or [] if p.get("monitored")}
+    mon_studios = {s["title"] for s in call(WHISPARR, wk, "GET", "/studio") or [] if s.get("monitored")}
+    order = sorted(perfs, key=lambda f: perfs[f].casefold())
+    by = {perfs[f]: [] for f in order}
+    for m in call(WHISPARR, wk, "GET", "/movie") or []:
+        if not m.get("monitored") or m.get("hasFile") or not m.get("isAvailable", True):
+            continue
+        if (m.get("studioTitle") or "") in mon_studios:
+            continue
+        mine = [f for f in order if f in set(m.get("performerForeignIds") or [])]
+        if mine:
+            by[perfs[mine[0]]].append(m["id"])
+    return {k: v for k, v in by.items() if v}
+
+
+def run_phase(label, groups, done, st, wk, pk):
     last_pause = None
-    for studio, ids in studios.items():
-        if studio in st["done"]:
+    for group, ids in groups.items():
+        if group in done:
             continue
         for i in range(0, len(ids), CHUNK):
             chunk = ids[i:i + CHUNK]
@@ -212,12 +215,48 @@ def main():
             save_state(st)
             t0 = time.time()
             res = wait_command(wk, cmd["id"])
-            log.info("%s: %d scenes (%d-%d of %d) %s in %.0fs", studio, len(chunk), i + 1, i + len(chunk),
-                     len(ids), res.get("status"), time.time() - t0)
-        st["done"].append(studio)
+            log.info("%s %s: %d scenes (%d-%d of %d) %s in %.0fs", label, group, len(chunk), i + 1,
+                     i + len(chunk), len(ids), res.get("status"), time.time() - t0)
+        done.append(group)
         save_state(st)
-    notify(f"✅ Whisparr missing-scene search finished: {len(st['done'])} studios searched since "
-           f"{st['started'][:10]}.")
+
+
+def main():
+    wk, pk = api_key("whisparr"), api_key("prowlarr")
+    if not wk:
+        log.error("no Whisparr API key")
+        return 1
+    st = load_state()
+    st.setdefault("perf_done", [])
+    studios = missing_by_studio(wk)
+    if "--plan" in sys.argv or "--status" in sys.argv:
+        todo = {s: ids for s, ids in studios.items() if s not in st["done"]}
+        perf = {p: ids for p, ids in missing_by_performer(wk).items() if p not in st["perf_done"]}
+        print(f"phase 1 studios: {len(studios)} total, {len(todo)} to go, {sum(len(v) for v in todo.values())} scenes; "
+              f"phase 2 performers: {len(perf)} to go, {sum(len(v) for v in perf.values())} scenes; "
+              f"searched last 24h: {searched_last_24h(st)}")
+        if "--plan" in sys.argv:
+            for s, ids in list(todo.items())[:40]:
+                print(f"  studio    {len(ids):5d}  {s}")
+            for p, ids in perf.items():
+                print(f"  performer {len(ids):5d}  {p}")
+        return 0
+    total = sum(len(v) for s, v in studios.items() if s not in st["done"])
+    if not st.get("started"):
+        st["started"] = datetime.now(timezone.utc).isoformat()
+        notify(f"🔎 Whisparr missing-scene search started ({'all' if ALL_STUDIOS else 'monitored'} studios): {total} scenes across "
+               f"{sum(s not in st['done'] for s in studios)} studios, one studio at a time, "
+               f"at most {DAILY_BUDGET} scenes a day. Monitored performers follow.")
+        save_state(st)
+    if not st.get("studios_finished"):
+        run_phase("studio", studios, st["done"], st, wk, pk)
+        st["studios_finished"] = datetime.now(timezone.utc).isoformat()
+        save_state(st)
+        notify(f"✅ Whisparr studio phase finished: {len(st['done'])} studios. Starting monitored performers.")
+    perf = missing_by_performer(wk)      # computed after phase 1, so it reflects what phase 1 filled
+    run_phase("performer", perf, st["perf_done"], st, wk, pk)
+    notify(f"✅ Whisparr missing-scene search finished: studios, then {len(st['perf_done'])} performers, "
+           f"since {st['started'][:10]}.")
     return 0
 
 
