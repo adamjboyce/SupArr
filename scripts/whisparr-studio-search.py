@@ -186,7 +186,7 @@ def main():
     if not st.get("started"):
         st["started"] = datetime.now(timezone.utc).isoformat()
         notify(f"🔎 Whisparr missing-scene search started ({'all' if ALL_STUDIOS else 'monitored'} studios): {total} scenes across "
-               f"{len(studios) - len(st['done'])} studios, one studio at a time, "
+               f"{sum(s not in st['done'] for s in studios)} studios, one studio at a time, "
                f"at most {DAILY_BUDGET} scenes a day.")
         save_state(st)
     last_pause = None
