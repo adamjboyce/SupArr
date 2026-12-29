@@ -2297,6 +2297,11 @@ add_cron "import-check.py" \
     "7,22,37,52 * * * * python3 ${SUPARR_SCRIPTS}/import-check.py >> /var/log/suparr-import-check.log 2>&1" \
     "Import completeness check (every 15 min)"
 
+# --- Grab-loop cap: unmonitor items whose grabs keep failing, retry in 30 days (2026-12-29) ---
+add_cron "grab-loop-cap.py" \
+    "45 * * * * python3 ${SUPARR_SCRIPTS}/grab-loop-cap.py >> /var/log/suparr-grab-loop-cap.log 2>&1" \
+    "Grab-loop cap (hourly)"
+
 # --- Container watchdog: recover dead containers after Watchtower ---
 add_cron "container-watchdog.sh" \
     "15 5 * * * ${SUPARR_SCRIPTS}/container-watchdog.sh >> /var/log/container-watchdog.log 2>&1" \
